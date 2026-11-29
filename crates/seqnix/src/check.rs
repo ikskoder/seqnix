@@ -1060,8 +1060,8 @@ fn run(
     let mut lines: Vec<String> = Vec::new();
     let walked = {
         let pause = &mut *steps.pause;
-        let mut get = |page: u32| {
-            rec.step("nixpkgs tracker", &format!("reading page {page}\u{2026}"));
+        let mut get = |page: u32, shown: &str| {
+            rec.step("nixpkgs tracker", shown);
             get_json(&format!("{TRACKER_URL}{page}"), 4 << 20, HTTP_TIME)
         };
         let mut wait = || {
@@ -1552,7 +1552,9 @@ fn run(
             rec.log(&format!("  {NAME_MATCH_ROW}: {what}"));
         }
         let scanned = (steps.name_match)(resolved, &mut |stage: &str| {
-            let text = if first_time {
+            // A stage with its own progress bar (the years) has no room
+            // left on the line for the size: "starting" said it.
+            let text = if first_time && !stage.contains('[') {
                 format!("{stage}, a few hundred MB in all\u{2026}")
             } else {
                 format!("{stage}\u{2026}")
@@ -2000,6 +2002,7 @@ fn run(
                 kwanted.push(cve.to_string());
             }
         }
+        rec.step("kernel", "reading the kernel records\u{2026}");
         let pause = &mut *steps.pause;
         let mut get = |url: &str| get_json(url, 2 << 20, HTTP_TIME);
         let mut wait = || {
@@ -2007,11 +2010,20 @@ fn run(
                 pause(KERNEL_PACE);
             }
         };
+        let mut progress = |done: usize, total: usize| {
+            rec.step(
+                "kernel",
+                &format!(
+                    "reading records {}",
+                    crate::display::progress_bar(done, total)
+                ),
+            );
+        };
         let mut fetch = Fetch {
             get: &mut get,
             pause: &mut wait,
+            progress: &mut progress,
         };
-        rec.step("kernel", "reading the kernel records\u{2026}");
         let synced = sync_kernel(kev, &mut kcache, now, &mut fetch);
         kcache.insert("schema".into(), Value::from(SCHEMA));
         save_map(&spath("kernel.json"), &kcache)?;

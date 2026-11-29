@@ -691,8 +691,15 @@ fn fetch_years(
             (s.pause)(Duration::from_secs(2));
         }
         first = false;
+        // The year being downloaded among all of them, as a bar: in a
+        // round the years fetched since it started are skipped.
+        let count = |n: i64| usize::try_from(n.saturating_add(1)).unwrap_or(0);
         (s.progress)(&format!(
-            "downloading NVD {y} ({FIRST_YEAR}\u{2013}{current_year})"
+            "downloading {} years",
+            crate::display::progress_bar(
+                count(y.saturating_sub(FIRST_YEAR)),
+                count(current_year.saturating_sub(FIRST_YEAR))
+            )
         ));
         let Some(feed) = fetch(s, &y.to_string(), MAX_PACKED, MAX_UNPACKED)? else {
             // Early enough that the changes feed holds the whole year.

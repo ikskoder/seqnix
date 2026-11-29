@@ -216,6 +216,10 @@ pub fn ranges_from_value(v: &Value) -> Result<Vec<Range>, SourceError> {
 pub struct Fetch<'a> {
     pub get: &'a mut dyn FnMut(&str) -> crate::http::JsonAnswer,
     pub pause: &'a mut dyn FnMut(),
+    /// Before each record is asked for: its place among the records of
+    /// KEV's kernel entries and their number (records read recently are
+    /// skipped, so the count may jump).
+    pub progress: &'a mut dyn FnMut(usize, usize),
 }
 
 fn hours_since(fetched: Option<&Value>, now: Timestamp) -> Option<i64> {
@@ -287,7 +291,7 @@ pub fn sync_kernel(
     let mut sorted = wanted.clone();
     sorted.sort();
     let mut first = true;
-    for cve in &sorted {
+    for (place, cve) in sorted.iter().enumerate() {
         let recs = cache
             .get("records")
             .and_then(Value::as_object)
@@ -325,6 +329,7 @@ pub fn sync_kernel(
             }
             continue;
         }
+        (fetch.progress)(place.saturating_add(1), sorted.len());
         if !first {
             (fetch.pause)();
         }

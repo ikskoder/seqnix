@@ -183,9 +183,16 @@ function header() {
     h('div.row', null, health, themeBtn))];
   var last = D.last_success ? Date.parse(D.last_success) : NaN;
   var age = isNaN(last) ? null : (Date.now() - last) / 864e5;
+  // Sources that stay unread until the settings say something: running the
+  // check again does not help them, so the banner says what does.
+  var unset = D.sources.filter(function (s) { return !s.ok && s.fix_in_settings; }).map(function (s) { return s.name; });
   if (age === null || age > D.stale_days) {
-    out.push(h('div.banner', {role: 'alert'}, age === null
-      ? 'There has been no full check yet. An empty list below does not mean the system is safe.'
+    out.push(h('div.banner', {role: 'alert'}, age === null && unset.length
+      ? 'No check has read every source yet: ' + unset.join(', ') + (unset.length > 1 ? ' wait' : ' waits') + ' for your settings (see below). '
+        + 'Until they are set, no check is full, running it again does not change that, and an empty list below does not mean the system is safe.'
+      : age === null
+      ? 'No check has read every source yet: the first checks fetch the data in parts. Until one does, an empty list below does not mean the system is safe. '
+        + 'Each check goes on where the last one stopped: run seqnix check again, or wait for the next timed check.'
       : 'The last full check was ' + Math.floor(age) + ' days ago. The check is not working. An empty list below does not mean the system is safe.'));
   }
   if (D.sources.length && (view.sources || bad.length)) {

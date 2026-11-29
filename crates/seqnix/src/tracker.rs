@@ -290,9 +290,10 @@ pub const TRACKER_URL: &str =
     "https://tracker.security.nixos.org/api/v1/issues?expand=suggestions&page=";
 
 /// What the walk needs from outside: a page by number (status and JSON),
-/// the pause between requests, and a log line.
+/// with the words that say how far the walk has come while it is read, the
+/// pause between requests, and a log line.
 pub struct Walk<'a> {
-    pub get: &'a mut dyn FnMut(u32) -> crate::http::JsonAnswer,
+    pub get: &'a mut dyn FnMut(u32, &str) -> crate::http::JsonAnswer,
     pub pause: &'a mut dyn FnMut(),
     pub log: &'a mut dyn FnMut(String),
 }
@@ -317,6 +318,52 @@ fn created(issue: &Value) -> Result<&str, SourceError> {
         .ok_or_else(|| SourceError("the local tracker copy is damaged".into()))
 }
 
+/// What the walk is doing, for the words shown while a page is read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Stage {
+    /// New issues on top of a copy that was whole: a page or two.
+    New,
+    /// Filling the window (the first run, or one that goes on with it):
+    /// the pages go down in time towards its start.
+    Window,
+    /// Reading old issues again: the pages read so far in this run.
+    Again(u32),
+}
+
+/// How far the walk has come, in words for the line of the running step:
+/// the window as days from now back to the oldest issue reached, since the
+/// number of its pages is known only at its bottom (the list is newest
+/// first and says only how many issues the whole tracker holds).
+fn progress(stage: Stage, page: u32, reached: Option<&str>, target: &str, now: &str) -> String {
+    const DAY: i64 = 86_400_000_000;
+    match stage {
+        Stage::New => format!("new issues, page {page}\u{2026}"),
+        Stage::Again(read) => format!(
+            "older issues again {}",
+            crate::display::progress_bar(
+                usize::try_from(read).unwrap_or(usize::MAX),
+                usize::try_from(TRACKER_REREAD_PAGES).unwrap_or(usize::MAX)
+            )
+        ),
+        Stage::Window => {
+            let Some(now) = parse_iso(now) else {
+                return format!("reading page {page}\u{2026}");
+            };
+            let days = |t: Option<&str>| {
+                t.and_then(parse_iso).map_or(0, |t| {
+                    usize::try_from(now.0.saturating_sub(t.0).div_euclid(DAY)).unwrap_or(0)
+                })
+            };
+            let total = days(Some(target));
+            let done = days(reached).min(total);
+            format!(
+                "{} days, page {page}",
+                crate::display::progress_bar(done, total)
+            )
+        }
+    }
+}
+
 struct State<'w, 'a> {
     issues: Map,
     wm: Map,
@@ -329,6 +376,11 @@ struct State<'w, 'a> {
     /// The start of the window as asked for today (`target` may be older:
     /// a window is never shrunk), where a round of reading again ends.
     window: String,
+    /// The start of the window the walk fills (`target`), and what it does.
+    target: String,
+    stage: Stage,
+    /// The oldest issue the window holds so far.
+    reached: Option<String>,
     walk: &'w mut Walk<'a>,
 }
 
@@ -338,7 +390,17 @@ impl State<'_, '_> {
             (self.walk.pause)();
         }
         self.pages = self.pages.saturating_add(1);
-        let (status, data) = (self.walk.get)(page)?;
+        if let Stage::Again(read) = self.stage {
+            self.stage = Stage::Again(read.saturating_add(1));
+        }
+        let shown = progress(
+            self.stage,
+            page,
+            self.reached.as_deref(),
+            &self.target,
+            &self.now_s,
+        );
+        let (status, data) = (self.walk.get)(page, &shown)?;
         if status == 404 {
             // Past the last page, unless the list said there is more: then
             // a page went missing in the middle and this is not the end.
@@ -416,11 +478,27 @@ impl State<'_, '_> {
                 oldest = Some(c);
             }
         }
+        if let Some(o) = &oldest
+            && self.reached.as_ref().is_none_or(|r| o < r)
+        {
+            self.reached = Some(o.clone());
+        }
         Ok((known, oldest))
     }
 
     fn walk(&mut self, target: &str, newest_before: Option<&str>) -> Result<(), SourceError> {
         let whole_before = wm_str(&self.wm, "complete_back_to").is_some();
+        self.target = target.to_string();
+        self.stage = if whole_before {
+            Stage::New
+        } else {
+            Stage::Window
+        };
+        // A window filled in part before: the new issues on top are read
+        // first, and the bar starts where the copy reaches.
+        if !whole_before {
+            self.reached = wm_str(&self.wm, "partial_back_to");
+        }
         // Head: new issues since the last run.
         let stop_at = wm_str(&self.wm, "resync_to");
         let mut head_oldest: Option<String> = None;
@@ -481,6 +559,10 @@ impl State<'_, '_> {
                 }
             }
             let mut page = (newer / 10).max(1);
+            self.stage = Stage::Window;
+            if self.reached.as_ref().is_none_or(|r| edge < *r) {
+                self.reached = Some(edge.clone());
+            }
             loop {
                 if self.pages >= TRACKER_MAX_PAGES {
                     let shown: String = edge.chars().take(10).collect();
@@ -582,6 +664,7 @@ impl State<'_, '_> {
         // After REREAD_TRIES runs in a row with trouble, the page that fails
         // in this one is stepped over (one page a run).
         let mut tolerate = fails >= REREAD_TRIES;
+        self.stage = Stage::Again(0);
         let mut read = 0u32;
         while read < TRACKER_REREAD_PAGES && self.pages < TRACKER_MAX_PAGES {
             read = read.saturating_add(1);
@@ -717,6 +800,9 @@ pub fn sync_tracker(
         last_newest: None,
         now_s,
         window: target.clone(),
+        target: target.clone(),
+        stage: Stage::New,
+        reached: None,
         walk,
     };
     let result = (|| {
@@ -750,4 +836,53 @@ pub fn sync_tracker(
     cache.insert("watermark".into(), Value::Object(st.wm));
     cache.insert("schema".into(), Value::from(crate::kev::SCHEMA));
     result.map(|()| pages)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: &str = "2026-11-29T12:00:00Z";
+    const START: &str = "2026-08-31T12:00:00Z";
+
+    #[test]
+    fn the_window_shows_how_many_of_its_days_are_read() {
+        assert_eq!(
+            progress(Stage::Window, 1, None, START, NOW),
+            format!("{} days, page 1", crate::display::progress_bar(0, 90))
+        );
+        assert_eq!(
+            progress(Stage::Window, 40, Some("2026-10-30T08:00:00Z"), START, NOW),
+            format!("{} days, page 40", crate::display::progress_bar(30, 90))
+        );
+        // An issue older than the start is the bottom: all of it.
+        assert_eq!(
+            progress(Stage::Window, 127, Some("2026-08-20T00:00:00Z"), START, NOW),
+            format!("{} days, page 127", crate::display::progress_bar(90, 90))
+        );
+    }
+
+    #[test]
+    fn reading_again_counts_its_pages_and_new_issues_only_the_page() {
+        assert_eq!(
+            progress(Stage::Again(3), 52, None, START, NOW),
+            format!("older issues again {}", crate::display::progress_bar(3, 10))
+        );
+        assert_eq!(
+            progress(Stage::New, 2, None, START, NOW),
+            "new issues, page 2\u{2026}"
+        );
+    }
+
+    #[test]
+    fn every_line_fits_the_step_line() {
+        for s in [
+            progress(Stage::Window, 160, Some("2026-09-01T00:00:00Z"), START, NOW),
+            progress(Stage::Again(10), 160, None, START, NOW),
+        ] {
+            // Not cut: the name column takes 19 characters of the 80.
+            assert!(19 + s.chars().count() <= 80, "{s}");
+            assert!(crate::display::step_line("nixpkgs tracker", &s).ends_with(&s));
+        }
+    }
 }

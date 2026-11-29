@@ -2467,12 +2467,18 @@ def t_terminal_shows_what_each_step_is_doing(e):
     # line below the rows while it runs, and its row takes its place.
     tty = e.run_tty("check", "--name-match", "skip")
     for doing in ("  system           reading the installed packages\u2026",
-                  "  nixpkgs tracker  reading page 1\u2026",
+                  # The first run fills the window: how many of its days
+                  # are read, since its number of pages is known only at its
+                  # bottom.
+                  "  nixpkgs tracker  [" + "." * 30 + "] 0 of 90 days, page 1",
                   "  KEV              downloading the list\u2026",
                   "  EPSS             downloading the scores\u2026",
                   "  channel index    reading the package lists\u2026",
                   "  kernel           reading the kernel records\u2026"):
         assert doing in tty, (doing, repr(tty[:3000]))
+    # The kernel records as a bar: the record asked for among KEV's
+    # kernel entries.
+    assert re.search(r"  kernel           reading records \[[#.]{30}\] [1-9]\d* of [1-9]\d*", tty), repr(tty[:3000])
     shown = screen(tty)
     assert not [l for l in shown if l.endswith("\u2026")], shown
     rows = [l.split()[0] for l in shown if re.match(r"  \S.{15} (ok|FAILED) ", l)]
@@ -2491,9 +2497,11 @@ def t_terminal_shows_what_each_step_is_doing(e):
     year = int(day()[:4])
     for doing in ("  name match (NVD) starting, a few hundred MB to download\u2026",
                   "  name match (NVD) reading the current system, a few hundred MB in all\u2026",
-                  f"  name match (NVD) downloading NVD {year} (2002\u2013{year}), a few hundred MB in all\u2026",
                   "  name match (NVD) matching names, a few hundred MB in all\u2026"):
         assert doing in tty, (doing, repr(tty[:4000]))
+    # The years as a bar: the year being downloaded among all of them.
+    years = year - 2002 + 1
+    assert re.search(r"  name match \(NVD\) downloading \[[#.]{30}\] %d of %d years" % (years, years), tty), repr(tty[:4000])
     assert not [l for l in screen(tty) if l.endswith("\u2026")], screen(tty)
     tty = e.run_tty("check", "--name-match", "now", extra=env)
     assert "  name match (NVD) starting\u2026" in tty and "hundred MB" not in tty, repr(tty[:4000])
