@@ -1,0 +1,13 @@
+[package]
+name = "seqnix"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+nvdscan = { path = "../nvdscan" }
+
+[lints]
+workspace = true

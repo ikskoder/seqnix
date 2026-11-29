@@ -1,0 +1,22 @@
+# build output (/target, or wherever CARGO_TARGET_DIR points)
+/result
+/target
+/result-*
+__pycache__/
+*.pyc
+
+# local state, reports and anything fetched: never in the repository
+/.state/
+/.cache/
+*.html
+!/docs/*.html
+
+# secrets and editor leftovers
+.env
+.env.*
+!.env.example
+*.swp
+.direnv/
+
+# scratch for the tests (TMPDIR in the dev container)
+/.tmp/

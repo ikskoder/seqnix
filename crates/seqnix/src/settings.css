@@ -1,0 +1,44 @@
+/* The settings page, on top of report.css (its variables, boxes, buttons and
+   patterns apply here too). */
+h2{font-size:16px;margin:0 0 4px;color:var(--title)}
+.intro{margin:0 0 8px}
+.cols{display:grid;grid-template-columns:minmax(0,1fr) 200px;gap:0 20px;align-items:start}
+.toc{position:sticky;top:12px;margin-top:12px;padding:10px 0 10px 12px;border-left:1px solid var(--line)}
+.toc h3{margin:0 0 6px 10px}
+.toc button{display:block;width:100%;text-align:left;border:0;border-left:3px solid transparent;background:transparent;padding:5px 10px;border-radius:0 6px 6px 0;font-size:13.5px}
+.toc button:hover{background:var(--soft)}
+.toc button[aria-current=true]{border-left-color:var(--title);color:var(--title);font-weight:600;background:var(--soft)}
+.toc button.bad::after{content:" \25cf";color:var(--crit)}
+.state{font-weight:600;margin:6px 0}.state.on{color:var(--ok)}.state.off{color:var(--high)}
+code{font:13px ui-monospace,"DejaVu Sans Mono",monospace;overflow-wrap:anywhere}
+.sec{padding:14px 16px}
+.field{margin:10px 0 4px;max-width:720px}
+.flabel{display:block;font-weight:600;margin-bottom:3px}
+.text{width:100%;border:1px solid var(--edge);background:var(--card);color:var(--fg);border-radius:8px;padding:6px 10px;font:inherit}
+.text.short{max-width:140px}
+.text[aria-invalid=true]{border-color:var(--crit)}
+select.text{max-width:240px}
+.help{font-size:13px;margin-top:3px}
+.msg{color:var(--crit);font-size:13px;margin-top:3px;min-height:0}
+.msg:empty{display:none}
+.note{color:var(--high);font-size:13px;margin-top:6px;max-width:720px}.note:empty{display:none}
+.note div+div{margin-top:3px}
+.rows{display:flex;flex-direction:column;gap:6px;max-width:720px}
+.rowhead{display:grid;grid-template-columns:1fr 1fr 36px;gap:8px;font-size:12.5px;max-width:720px;margin-top:6px}
+.row2{display:grid;grid-template-columns:1fr 1fr 36px;gap:8px;align-items:center}
+.icon.del:hover{color:var(--crit);border-color:var(--crit);background:var(--crit-bg)}
+button.small{border:1px solid var(--edge);background:var(--card);border-radius:8px;padding:6px 14px;min-height:36px;font-size:13px;justify-self:start;align-self:flex-start}
+.btnrow{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+[hidden]{display:none!important}
+input.file{font-size:13px;color:var(--mut);max-width:100%}
+input.file::file-selector-button{border:1px solid var(--edge);background:var(--card);color:var(--fg);border-radius:8px;padding:6px 14px;min-height:36px;margin-right:10px;font:inherit;cursor:pointer}
+input.file::file-selector-button:hover{border-color:var(--accent)}
+button.small:hover{border-color:var(--accent)}
+button.act:disabled{background:var(--soft);border-color:var(--edge);color:var(--mut);cursor:not-allowed}
+.out{background:var(--soft);border:1px solid var(--line);border-radius:8px;padding:10px 12px;font:13px/1.5 ui-monospace,"DejaVu Sans Mono",monospace;white-space:pre-wrap;overflow-wrap:anywhere;margin:10px 0}
+.sec .seg{margin:4px 0 6px}
+@media (max-width:900px){.cols{grid-template-columns:minmax(0,1fr)}.toc{display:none}}
+@media (max-width:760px){.row2,.rowhead{gap:6px}}
+.steps{border:1px solid var(--title);background:var(--watch-bg);border-radius:10px;padding:10px 14px;margin:10px 0 2px}
+.steps p{margin:4px 0}.steps .stephead{font-weight:600;color:var(--title)}
+.steps ol{margin:4px 0;padding-left:22px}.steps li{margin:2px 0}
