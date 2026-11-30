@@ -92,17 +92,17 @@ rec {
       '';
     };
 
-    epssThreshold = mkOption {
-      type = types.numbers.between 0.001 0.5;
-      default = 0.1;
-      example = 0.04;
+    epssThresholdPercent = mkOption {
+      type = types.numbers.between 0.1 50;
+      default = 10;
+      example = 4;
       description = ''
-        The EPSS score (the estimated chance of attacks in the next 30 days)
-        from which a finding whose installed version is affected is high,
-        which means a notification. 0.1: quiet, only clearly likely attacks.
-        0.04: what the FIRST EPSS team gives as the same amount of work as
-        acting on every CVSS critical vulnerability (about the top tenth).
-        0.008: their equivalent of acting on CVSS high and critical (about the
+        The EPSS score in per cent (the estimated chance of attacks in the next
+        30 days) from which a finding whose installed version is affected is
+        high, which means a notification. 10: quiet, only clearly likely
+        attacks. 4: what the FIRST EPSS team gives as the same amount of work
+        as acting on every CVSS critical vulnerability (about the top tenth).
+        0.8: their equivalent of acting on CVSS high and critical (about the
         top half), too many to be told of on a desktop. FIRST says the choice
         is each user's own: https://www.first.org/epss/using-epss
       '';
@@ -387,8 +387,8 @@ rec {
           };
         }
         # Written only when set: the tool reads a missing entry as off.
-        // lib.optionalAttrs (cfg.epssThreshold != 0.1) {
-          epss_threshold = cfg.epssThreshold;
+        // lib.optionalAttrs (cfg.epssThresholdPercent != 10) {
+          epss_threshold_percent = cfg.epssThresholdPercent;
         }
         // lib.optionalAttrs (cfg.updateDelayDays != null) {
           update_delay_days = cfg.updateDelayDays;

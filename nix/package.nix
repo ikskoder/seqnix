@@ -54,7 +54,7 @@ assert lib.assertMsg (lib.versionAtLeast curl.version "8.3") "seqnix needs curl 
 assert lib.assertMsg (stdenv.buildPlatform.canExecute stdenv.hostPlatform) "seqnix is not built for another platform: its tests could not run there.";
 
 let
-  version = "0.1.2";
+  version = "0.1.3";
 
   # The Rust workspace and nothing else: an edit of the docs, the scenarios
   # or the nix code does not recompile.
@@ -146,6 +146,9 @@ let
     mkdir -p work/tests
     cp ${../tests/page_check.py} work/tests/page_check.py
     cp ${../tests/report_fixture.py} work/tests/report_fixture.py
+    cp ${../tests/demo_fixture.py} work/tests/demo_fixture.py
+    mkdir -p work/docs
+    cp ${../docs/demo.html} work/docs/demo.html
     cp -r ${../tests/snippets} work/tests/snippets
     cp ${../README.md} work/README.md
     SEQNIX_TEST_TOOL=${unwrapped}/bin/seqnix SEQNIX_CHROMIUM=${lib.getExe chromium} python3 -I work/tests/page_check.py

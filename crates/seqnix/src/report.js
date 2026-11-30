@@ -12,6 +12,9 @@
 // opens the card of its finding. Addresses are built only from values that
 // pass a strict pattern, and h() sets https addresses only.
 var D = JSON.parse(document.getElementById('data').textContent);
+// "Now": the reader's clock, or for a demo page (D.demo) the time it was
+// built, so that a page made once still reads as it did that day.
+function nowMs() { return D.demo ? Date.parse(D.generated) : Date.now(); }
 // The EPSS score from which a finding is high (matching.rs EPSS_THRESHOLD), as a percentage.
 var EPSS_PCT = String(Math.round(D.epss_threshold * 1000) / 10);
 var LEVELS = ['critical', 'high', 'watch', 'info'];
@@ -62,8 +65,10 @@ function actionRank(a) {
 
 // ── Addresses, only from checked values ─────────────────────────────────
 var CVE_RE = /^CVE-\d{4}-\d{4,}$/;
-function cveHref(id) { return CVE_RE.test(id) ? 'https://www.cve.org/CVERecord?id=' + id : null; }
-function kevHref(id) { return CVE_RE.test(id) ? 'https://www.cisa.gov/known-exploited-vulnerabilities-catalog?field_cve=' + id : null; }
+// The demo's made-up CVE numbers (CVE-2099-...) lead nowhere: no links.
+function linkedCve(id) { return CVE_RE.test(id) && !(D.demo && /^CVE-2099-/.test(id)); }
+function cveHref(id) { return linkedCve(id) ? 'https://www.cve.org/CVERecord?id=' + id : null; }
+function kevHref(id) { return linkedCve(id) ? 'https://www.cisa.gov/known-exploited-vulnerabilities-catalog?field_cve=' + id : null; }
 function channelOf(release) {
   if (/^nixos-\d\d\.\d\dpre/.test(release) || /^nixos-unstable/.test(release)) return 'unstable';
   var m = /^nixos-(\d\d\.\d\d)\./.exec(release);
@@ -71,6 +76,7 @@ function channelOf(release) {
 }
 function pkgHref(name, channel) {
   if (!/^[A-Za-z0-9._+-]+$/.test(name || '')) return null;
+  if (D.demo) channel = ''; // the demo's channels are long gone from the search
   return 'https://search.nixos.org/packages?' + (channel ? 'channel=' + channel + '&' : '') + 'query=' + encodeURIComponent(name);
 }
 function commitHref(release) {
@@ -94,10 +100,12 @@ function ext(spec, href, title) {
 }
 
 // ── "?" and its explanation ─────────────────────────────────────────────
-// Shown while a mouse pointer is over it or it has the keyboard focus; a
-// click keeps it open (for touch screens) until the next click anywhere or
-// Esc. Esc also hides the one that has the keyboard focus, until the focus
-// moves on.
+// Shown while a mouse pointer is over the "?" or over the explanation itself,
+// and for a moment after it leaves (HINT_LINGER), so the pointer can cross the
+// gap between them; while the "?" has the keyboard focus; and after a click
+// (for touch screens) until the next click anywhere or Esc. Esc also hides the
+// one that has the keyboard focus, until the focus moves on.
+var HINT_LINGER = 400, hintOut = null;
 function closeHints() {
   document.querySelectorAll('.hint.on').forEach(function (x) {
     x.classList.remove('on');
@@ -107,34 +115,71 @@ function closeHints() {
   if (at) at.classList.add('off');
 }
 document.addEventListener('click', closeHints);
-document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeHints(); });
-// Where an explanation goes, worked out each time it is shown: under its "?"
-// when it fits there, else above it, else on the side with more room, then
-// scrolling inside itself. Never past an edge of the window: it is fixed to
-// the window, so a table that scrolls sideways does not cut it off either.
-var HINT_EDGE = 8, HINT_GAP = 4;
+document.addEventListener('keydown', function (e) {
+  if (e.key !== 'Escape') return;
+  closeHints();
+  document.querySelectorAll('.hint.hov').forEach(function (x) { x.classList.remove('hov'); });
+});
+// Where an explanation goes, worked out each time it is shown, the first of
+// these where it fits whole: under its "?", above it, beside it on the right
+// or the left (as wide as needed there, up to HINT_WIDEST, and as tall as the
+// window), under or above it wider. Only when none has room does it scroll
+// inside itself, on the side of the "?" with more room. Never past an edge of
+// the window and never over its "?": it is fixed to the window, so a table
+// that scrolls sideways does not cut it off either.
+var HINT_EDGE = 8, HINT_GAP = 4, HINT_WIDTH = 440, HINT_WIDEST = 760;
 function placeHint(wrap) {
   var pop = wrap.querySelector('.pop');
   if (getComputedStyle(pop).display === 'none') return;
   var vw = document.documentElement.clientWidth, vh = document.documentElement.clientHeight;
   var at = wrap.querySelector('.q').getBoundingClientRect(), read = pop.scrollTop;
-  pop.style.removeProperty('max-height');
-  pop.style.setProperty('width', Math.min(440, vw - 2 * HINT_EDGE) + 'px');
-  var tall = pop.offsetHeight;
+  var most = Math.max(vw - 2 * HINT_EDGE, 0), full = vh - 2 * HINT_EDGE;
   var below = vh - at.bottom - HINT_GAP - HINT_EDGE, above = at.top - HINT_GAP - HINT_EDGE;
-  var down = tall <= below || (tall > above && below >= above);
-  var room = Math.max(down ? below : above, 0);
+  var right = vw - at.right - HINT_GAP - HINT_EDGE, left = at.left - HINT_GAP - HINT_EDGE;
+  pop.style.removeProperty('max-height');
+  var tallAt = function (w) { pop.style.setProperty('width', w + 'px'); return pop.offsetHeight; };
+  var widths = function (room) {
+    var out = [];
+    for (var w = HINT_WIDTH; w <= Math.min(room, HINT_WIDEST); w += 80) out.push(w);
+    return out;
+  };
+  var put = function (top, x) {
+    pop.style.setProperty('top', top + 'px');
+    pop.style.setProperty('left', x + 'px');
+    pop.scrollTop = read;
+  };
+  var under = function (tall) {
+    var x = Math.max(HINT_EDGE, Math.min(at.left, vw - HINT_EDGE - pop.offsetWidth));
+    if (tall <= below) { put(at.bottom + HINT_GAP, x); return true; }
+    if (tall <= above) { put(at.top - HINT_GAP - tall, x); return true; }
+    return false;
+  };
+  var side = function (room, onRight) {
+    var ws = widths(room);
+    for (var i = 0; i < ws.length; i++) {
+      var tall = tallAt(ws[i]);
+      if (tall > full) continue;
+      put(Math.max(HINT_EDGE, Math.min(at.top - 12, vh - HINT_EDGE - tall)),
+        onRight ? at.right + HINT_GAP : at.left - HINT_GAP - ws[i]);
+      return true;
+    }
+    return false;
+  };
+  var first = Math.min(HINT_WIDTH, most);
+  if (under(tallAt(first))) return;
+  if (side(right, true) || side(left, false)) return;
+  var wide = widths(most);
+  for (var i = 1; i < wide.length; i++) if (under(tallAt(wide[i]))) return;
+  // No room anywhere: the side of the "?" with more room, scrolling inside.
+  var tall = tallAt(first), down = below >= above, room = Math.max(down ? below : above, 0);
   if (tall > room) { pop.style.setProperty('max-height', room + 'px'); tall = room; }
-  var top = down ? at.bottom + HINT_GAP : at.top - HINT_GAP - tall;
-  var left = Math.max(HINT_EDGE, Math.min(at.left, vw - HINT_EDGE - pop.offsetWidth));
-  pop.style.setProperty('top', top + 'px');
-  pop.style.setProperty('left', left + 'px');
-  pop.scrollTop = read;
+  put(down ? at.bottom + HINT_GAP : at.top - HINT_GAP - tall,
+    Math.max(HINT_EDGE, Math.min(at.left, vw - HINT_EDGE - pop.offsetWidth)));
 }
 // A shown explanation follows its "?" when the page or a table scrolls under
 // it, or the window changes size.
 function placeShownHints() {
-  document.querySelectorAll('.hint.on, .hint:hover, .hint:focus-within').forEach(placeHint);
+  document.querySelectorAll('.hint.on, .hint.hov, .hint:focus-within').forEach(placeHint);
 }
 window.addEventListener('scroll', function (e) {
   if (!(e.target.closest && e.target.closest('.pop'))) placeShownHints();
@@ -157,7 +202,18 @@ function hint(about, items) {
     return Array.isArray(it) ? h('span.pl.pg', null, own(it[0]), h('span', null, own(it[1]))) : h('span.pl', null, own(it));
   })));
   var place = function () { placeHint(wrap); };
-  wrap.addEventListener('mouseenter', place);
+  // A mouse only: a tap is a click, and a touch screen sends no leave.
+  wrap.addEventListener('pointerenter', function (e) {
+    if (e.pointerType !== 'mouse') return;
+    clearTimeout(hintOut);
+    document.querySelectorAll('.hint.hov').forEach(function (x) { if (x !== wrap) x.classList.remove('hov'); });
+    if (!wrap.classList.contains('hov')) { wrap.classList.remove('off'); wrap.classList.add('hov'); place(); }
+  });
+  wrap.addEventListener('pointerleave', function (e) {
+    if (e.pointerType !== 'mouse') return;
+    clearTimeout(hintOut);
+    hintOut = setTimeout(function () { wrap.classList.remove('hov'); }, HINT_LINGER);
+  });
   b.addEventListener('focus', place);
   b.addEventListener('click', place);
   return wrap;
@@ -181,8 +237,13 @@ function header() {
   }
   var out = [h('header.top', null, h('div.brand', null, h('h1', null, h('span.mark'), 'seqnix')),
     h('div.row', null, health, themeBtn))];
+  if (D.demo) out.push(h('div.box.demo', null,
+    h('p', null, h('b', null, 'A demo on a made-up machine. '),
+      'A NixOS desktop as it stood on ' + D.generated_local + ' UTC: it had not been restarted since an update a month before, and its flake lock pinned a release two weeks old. ' +
+      'Everything with a CVE-2026 number is real: the issues of the nixpkgs security tracker, the KEV entries and EPSS scores of that day, and the versions those releases held. ' +
+      'Everything numbered CVE-2099-... is made up to show what else the report does, and those numbers lead nowhere.')));
   var last = D.last_success ? Date.parse(D.last_success) : NaN;
-  var age = isNaN(last) ? null : (Date.now() - last) / 864e5;
+  var age = isNaN(last) ? null : (nowMs() - last) / 864e5;
   // Sources that stay unread until the settings say something: running the
   // check again does not help them, so the banner says what does.
   var unset = D.sources.filter(function (s) { return !s.ok && s.fix_in_settings; }).map(function (s) { return s.name; });
@@ -243,7 +304,7 @@ function copyFindings(fs, done) {
 // ── The verdict: what needs attention, the levels, when ─────────────────
 function ago(t) {
   if (isNaN(t)) return '';
-  var m = Math.max(0, Math.round((Date.now() - t) / 60000));
+  var m = Math.max(0, Math.round((nowMs() - t) / 60000));
   if (m < 1) return '(just now)';
   if (m < 60) return '(' + m + ' min ago)';
   var hours = Math.floor(m / 60), d = Math.floor(hours / 24), hr = hours % 24;
@@ -258,9 +319,11 @@ function verdict() {
   var headline = urgent ? plural(urgent, 'finding needs attention', 'findings need attention')
     : open.length ? 'No critical or high findings' : 'No open findings';
   // The "?" comes first: it explains the badges that follow.
-  var levelsHint = hint('About the levels', [D.help.note].concat(D.help.levels.map(function (p) {
+  // What a click on a level does comes first: it is what a reader opening the
+  // explanation over the badges wants to know, and the rest is long.
+  var levelsHint = hint('About the levels', [h('strong', null, 'Click a level to show or hide its findings.'), D.help.note].concat(D.help.levels.map(function (p) {
     return [h('span.lvl.' + p[0], null, p[1]), p[2]];
-  })).concat(['Click a level to show or hide its findings.']));
+  })));
   var counts = h('div.counts', {role: 'group', 'aria-label': 'Levels shown'}, levelsHint, LEVELS.map(function (l) {
     var on = view.levels[l];
     return h('button.cnt.' + l, {type: 'button', id: 'lvl-' + l, 'aria-pressed': on ? 'true' : 'false',
@@ -325,9 +388,15 @@ function leadCve(f) {
 function daysSince(day) {
   var m = /^(\d{4})-(\d\d)-(\d\d)$/.exec(day || '');
   if (!m) return '';
-  var then = new Date(+m[1], +m[2] - 1, +m[3]).getTime();
-  var now = new Date();
-  var d = Math.round((new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() - then) / 864e5);
+  var d;
+  if (D.demo) { // the demo's days are UTC days, counted from when it was built
+    var n = new Date(nowMs());
+    d = Math.round((Date.UTC(n.getUTCFullYear(), n.getUTCMonth(), n.getUTCDate()) - Date.UTC(+m[1], +m[2] - 1, +m[3])) / 864e5);
+  } else {
+    var then = new Date(+m[1], +m[2] - 1, +m[3]).getTime();
+    var now = new Date();
+    d = Math.round((new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime() - then) / 864e5);
+  }
   return d < 0 ? '' : d === 0 ? ' (today)' : ' (' + d + 'd)';
 }
 function cvssClass(x) { return x >= 9 ? 'cvss-critical' : x >= 7 ? 'cvss-high' : x >= 4 ? 'cvss-medium' : x > 0 ? 'cvss-low' : 'cvss-none'; }
@@ -711,7 +780,7 @@ function linksBlock(f, lead) {
   var one = oneName(f);
   var ph = one ? pkgHref(one) : null;
   if (ph) links.push({text: 'Package page', href: ph});
-  links = links.filter(function (l) { return /^https:\/\//.test(l.href); });
+  links = links.filter(function (l) { return /^https:\/\//.test(l.href) && !(D.demo && /CVE-2099-/.test(l.href)); });
   if (!links.length) return null;
   return h('dd.links', null, links.map(function (l) {
     // The state of a GitHub issue is left out: closed or open, it says

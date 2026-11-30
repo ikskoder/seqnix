@@ -77,6 +77,66 @@ def settings(name, cfg):
     return os.path.join(state, "settings.html")
 
 
+DEMO_NOW = "2026-11-29T16:00:00Z"
+DEMO_KEPT = os.path.join(HERE, "..", "docs", "demo.html")
+
+
+def demo_page():
+    """The website's demo report (docs/demo.html), built again from
+    tests/demo_fixture.py as `just demo-page` builds it: it must be the
+    committed file byte for byte, or a change of the report would ship an old
+    demo."""
+    state = os.path.join(WORK, "demo")
+    cfg = os.path.join(WORK, "demo.json")
+    with open(cfg, "w") as f:
+        f.write("{}\n")
+    e = {k: v for k, v in os.environ.items() if not k.startswith("SEQNIX_")}
+    e.update(TZ="UTC", HOME=os.path.join(WORK, "home"))
+    subprocess.run([sys.executable, "-I", os.path.join(HERE, "demo_fixture.py"), state], env=e, check=True, stdout=subprocess.DEVNULL)
+    e.update(SEQNIX_STATE=state, SEQNIX_CACHE=os.path.join(WORK, "demo-cache"), SEQNIX_CONFIG=cfg,
+             SEQNIX_TEST_NOW=DEMO_NOW, SEQNIX_TEST_DEMO="1")
+    r = subprocess.run([TOOL, "html"], env=e, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    if r.returncode:
+        sys.exit("page_check: the demo report failed: %s" % r.stderr.strip())
+    path = os.path.join(state, "report.html")
+    try:
+        with open(DEMO_KEPT, "rb") as f:
+            kept = f.read()
+    except OSError:
+        kept = None
+    with open(path, "rb") as f:
+        same = f.read() == kept
+    if not same:
+        failures.append("docs/demo.html is not the demo report of this build: write it again with just demo-page")
+    print("%-34s %s" % ("demo page", "as kept in docs/demo.html" if same else "differs"))
+    return path
+
+
+# What the demo must show, and what it must not: its banner, the real cases
+# (both criticals, the reboot, the pin advice, EPSS of that day), no stale
+# warning a week later, no link for a made-up CVE and none to a channel the
+# package search no longer has.
+DEMO_SHOWS = """(function () {
+  var D = JSON.parse(document.getElementById('data').textContent), t = document.body.innerText, bad = [];
+  var open = D.findings.filter(function (f) { return f.state === 'open'; });
+  function count(l) { return open.filter(function (f) { return f.level === l; }).length; }
+  if (!D.demo) bad.push('not built as a demo');
+  if (count('critical') !== 2 || count('high') !== 2) bad.push('levels: ' + count('critical') + ' critical, ' + count('high') + ' high');
+  if (count('watch') + count('info') < 10) bad.push('only ' + (count('watch') + count('info')) + ' medium and low');
+  if (t.indexOf('A demo on a made-up machine') < 0) bad.push('no demo banner');
+  var cves = open.map(function (f) { return f.cve; }).join(' ');
+  ['CVE-2026-111497', 'CVE-2026-123158', 'CVE-2026-125350'].forEach(function (w) { if (cves.indexOf(w) < 0) bad.push('no open finding of ' + w); });
+  // The real tracker issues link to the tracker, the made-up ones nowhere.
+  var hrefs = [].concat.apply([], D.findings.map(function (f) { return (f.links || []).map(function (l) { return l[1]; }); }));
+  if (hrefs.indexOf('https://tracker.security.nixos.org/issues/NIXPKGS-2026-3162') < 0) bad.push('no link to the tracker issue of brotli');
+  if (hrefs.some(function (u) { return /NIXPKGS-2099/.test(u); })) bad.push('a link for a made-up tracker issue');
+  if (document.querySelector('.banner')) bad.push('a warning banner: ' + document.querySelector('.banner').textContent);
+  if (document.querySelector('a[href*="CVE-2099"]')) bad.push('a link for a made-up CVE');
+  if (document.querySelector('a[href*="channel=nixos-"]')) bad.push('a link to a channel of the package search');
+  return bad;
+})()"""
+
+
 def web_page():
     """The website's page (`settings --web`), as the release publishes it."""
     out = os.path.join(WORK, "web")
@@ -485,24 +545,43 @@ PRESS_ALL = """(async function () {
 
 # Every explanation, opened with its "?" at the bottom and at the top of the
 # window, with every finding open: the ones that do not fit in the window
-# whole (an explanation drawn under a "?" at the bottom edge was cut off).
+# whole (an explanation drawn under a "?" at the bottom edge was cut off),
+# that cover their "?", and the ones that scroll inside themselves although
+# the window had room for them whole beside the "?" (the help on the levels
+# did, under a "?" near the top of a short window, and a reader moving the
+# mouse there to scroll it lost it on the way).
 OFF_SCREEN = """(async function () {
   var tick = function () { return new Promise(function (r) { setTimeout(r, 0); }); };
   for (var k = 0, shut; k < 200 && (shut = document.querySelector('.rowhit[aria-expanded=false]')); k++) { shut.click(); await tick(); }
-  var vw = document.documentElement.clientWidth, vh = document.documentElement.clientHeight, bad = [], seen = 0;
+  var vw = document.documentElement.clientWidth, vh = document.documentElement.clientHeight, bad = [], scrolls = [], seen = 0;
   var qs = [].slice.call(document.querySelectorAll('.q')).filter(function (q) { return q.getClientRects().length; });
   for (var i = 0; i < qs.length; i++) {
     for (var end = 0; end < 2; end++) {
       var q = qs[i], at = q.getBoundingClientRect();
       window.scrollBy(0, end ? at.top - 1 : at.bottom - vh + 1);
       q.click(); await tick(); seen++;
-      var r = q.parentNode.querySelector('.pop').getBoundingClientRect();
-      if (!(r.height > 0 && r.top >= 0 && r.left >= 0 && r.bottom <= vh && r.right <= vw))
-        bad.push(q.getAttribute('aria-label') + (end ? ' (top)' : ' (bottom)'));
+      var pop = q.parentNode.querySelector('.pop'), r = pop.getBoundingClientRect(), a = q.getBoundingClientRect();
+      var where = q.getAttribute('aria-label') + (end ? ' (top)' : ' (bottom)');
+      if (!(r.height > 0 && r.top >= 0 && r.left >= 0 && r.bottom <= vh && r.right <= vw)) bad.push(where);
+      else if (r.left < a.right && a.left < r.right && r.top < a.bottom && a.top < r.bottom) bad.push(where + ' covers its "?"');
+      else if (pop.scrollHeight > pop.clientHeight + 1) scrolls.push(where);
       q.click(); await tick();
     }
   }
-  return [seen, bad];
+  return [seen, bad, scrolls];
+})()"""
+
+# Where the "?" of the levels and its explanation are, the explanation shown
+# by the mouse: [x, y] of the "?", a point in the gap between the two and a
+# point inside the explanation, and whether it is shown.
+HOVER_AT = """(function () {
+  var q = document.querySelector('.q[aria-label="About the levels"]'), pop = q.parentNode.querySelector('.pop');
+  var a = q.getBoundingClientRect(), r = pop.getBoundingClientRect();
+  var shown = getComputedStyle(pop).display !== 'none';
+  var gap = !shown ? null : r.top >= a.bottom ? [a.left + a.width / 2, (a.bottom + r.top) / 2]
+    : r.bottom <= a.top ? [a.left + a.width / 2, (r.bottom + a.top) / 2]
+    : r.left >= a.right ? [(a.right + r.left) / 2, a.top + a.height / 2] : [(r.right + a.left) / 2, a.top + a.height / 2];
+  return [[a.left + a.width / 2, a.top + a.height / 2], gap, shown ? [r.left + r.width / 2, r.top + Math.min(r.height / 2, 40)] : null, shown];
 })()"""
 
 failures = []
@@ -556,6 +635,7 @@ def main():
     empty = report("empty", False)
     # Failed sources, one of them the settings: the row links to the settings page.
     failing = report("failing", True, FAILED_SOURCE="1")
+    demo = demo_page()
     global web
     web = web_page()
     pages = [
@@ -587,27 +667,59 @@ def main():
             look(b, "report by program", url + "#programs", dark, has_items)
             look(b, "report empty", "file://" + empty, dark, "document.body.innerText.trim().length > 0")
             look(b, "report failing", "file://" + failing, dark, has_items)
+            look(b, "demo report", "file://" + demo, dark, has_items)
+            look(b, "demo report by program", "file://" + demo + "#programs", dark, has_items)
             for label, path in pages:
                 # Every value the summary counts has its red note on the page: a
                 # note of a block that is not drawn left the reader stuck once.
                 look(b, label, "file://" + path, dark, "document.querySelectorAll('input,select').length > 0 && " + NOTES_SHOWN)
-        # Every explanation inside the window, in a wide one and in half of a small
-        # laptop screen (a window snapped to one side).
-        for w, ht in ((1280, 1000), (683, 768)):
+        # Every explanation inside the window, in a wide one, in half of a small
+        # laptop screen (a window snapped to one side) and in a short one.
+        for w, ht in ((1280, 1000), (683, 768), (1280, 560)):
             b.call("Emulation.setDeviceMetricsOverride", {"width": w, "height": ht, "deviceScaleFactor": 1, "mobile": False}, True)
             # The cards of programs have no "?", only the page's own two remain there.
             for frag, least in (("", 20), ("#programs", 4)):
                 tag = "report%s explanations %dx%d" % (" by program" if frag else "", w, ht)
                 b.open(url + frag, False)
-                seen, bad = b.eval(OFF_SCREEN)
+                seen, bad, scrolls = b.eval(OFF_SCREEN)
                 probs = b.problems()
                 if seen < least:
                     probs.append("only %d explanations opened, the made-up state has more" % seen)
                 if bad:
                     probs.append("%d explanations do not fit in the window: %s" % (len(bad), ", ".join(bad[:5])))
+                if scrolls:
+                    probs.append("%d explanations scroll though the window has room beside their \"?\": %s" % (len(scrolls), ", ".join(scrolls[:5])))
                 for p in probs:
                     failures.append("%s: %s" % (tag, p))
                 print("%-34s %s, %d opened" % (tag, "errors" if probs else "ok", seen))
+        # A real mouse: on the "?", across the gap and into its explanation, which
+        # must still be there (it vanished in the gap once, so its long text
+        # could not be scrolled), and away, after which it must go. In a short
+        # window, where the help on the levels goes beside its "?".
+        b.call("Emulation.setDeviceMetricsOverride", {"width": 1280, "height": 560, "deviceScaleFactor": 1, "mobile": False}, True)
+        b.open(url, False)
+        mouse = lambda xy: b.call("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": xy[0], "y": xy[1]}, True)
+        probs = b.problems()
+        q, _, _, _ = b.eval(HOVER_AT)
+        mouse(q)
+        b.eval("new Promise(function (r) { setTimeout(r, 50); })")
+        _, gap, inside, shown = b.eval(HOVER_AT)
+        if not shown:
+            probs.append("the explanation of the levels is not shown with the mouse on its \"?\"")
+        else:
+            mouse(gap)
+            b.eval("new Promise(function (r) { setTimeout(r, 150); })")
+            mouse(inside)
+            b.eval("new Promise(function (r) { setTimeout(r, 600); })")
+            if not b.eval(HOVER_AT)[3]:
+                probs.append("the explanation of the levels went away while the mouse crossed over to it")
+            mouse((2, 2))
+            b.eval("new Promise(function (r) { setTimeout(r, 600); })")
+            if b.eval(HOVER_AT)[3]:
+                probs.append("the explanation of the levels stays after the mouse left it")
+        probs += b.problems()
+        failures.extend("report hover: %s" % p for p in probs)
+        print("%-34s %s" % ("report explanation by mouse", "errors" if probs else "ok"))
         b.call("Emulation.clearDeviceMetricsOverride", {}, True)
         # The link of the settings row leads to a page the report wrote next to itself.
         b.open("file://" + failing, False)
@@ -663,6 +775,11 @@ def main():
         for name in apps:
             frag = "#programs/" + urllib.parse.quote(name, safe="")
             look(b, "report " + frag, url + frag, False, "!!document.querySelector('.acard')")
+        b.open("file://" + demo, False)
+        shows = b.eval(DEMO_SHOWS)
+        if shows:
+            failures.append("demo report: " + "; ".join(shows))
+        print("%-34s %s" % ("demo shows", "errors" if shows else "the real cases, no stale warning, no dead links"))
         lock_parity(b)
         page_snippets(b)
         try_command(b)

@@ -4,11 +4,12 @@ h2{font-size:16px;margin:0 0 4px;color:var(--title)}
 .intro{margin:0 0 8px}
 .cols{display:grid;grid-template-columns:minmax(0,1fr) 200px;gap:0 20px;align-items:start}
 .toc{position:sticky;top:12px;margin-top:12px;padding:10px 0 10px 12px;border-left:1px solid var(--line)}
-.toc h3{margin:0 0 6px 10px}
-.toc button{display:block;width:100%;text-align:left;border:0;border-left:3px solid transparent;background:transparent;padding:5px 10px;border-radius:0 6px 6px 0;font-size:13.5px}
+.toc h3{margin:0 0 6px 21px}
+/* Each line keeps room for the dot at its start, empty unless the block has a value to fix, so no title moves when a dot comes or goes. */
+.toc button{position:relative;display:block;width:100%;text-align:left;border:0;border-left:3px solid transparent;background:transparent;padding:5px 10px 5px 21px;border-radius:0 6px 6px 0;font-size:13.5px}
 .toc button:hover{background:var(--soft)}
 .toc button[aria-current=true]{border-left-color:var(--title);color:var(--title);font-weight:600;background:var(--soft)}
-.toc button.bad::after{content:" \25cf";color:var(--crit)}
+.toc button.bad::before{content:"";position:absolute;left:7px;top:calc(5px + .5lh - 4px);width:8px;height:8px;border-radius:50%;background:var(--crit)}
 .state{font-weight:600;margin:6px 0}.state.on{color:var(--ok)}.state.off{color:var(--high)}
 code{font:13px ui-monospace,"DejaVu Sans Mono",monospace;overflow-wrap:anywhere}
 .sec{padding:14px 16px}
@@ -16,6 +17,7 @@ code{font:13px ui-monospace,"DejaVu Sans Mono",monospace;overflow-wrap:anywhere}
 .flabel{display:block;font-weight:600;margin-bottom:3px}
 .text{width:100%;border:1px solid var(--edge);background:var(--card);color:var(--fg);border-radius:8px;padding:6px 10px;font:inherit}
 .text.short{max-width:140px}
+.unit{display:inline-flex;align-items:center;gap:6px}
 .text[aria-invalid=true]{border-color:var(--crit)}
 select.text{max-width:240px}
 .help{font-size:13px;margin-top:3px}

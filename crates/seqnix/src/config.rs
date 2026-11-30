@@ -150,7 +150,8 @@ pub struct Config {
     pub update_delay_days: Option<u16>,
     /// The EPSS score from which an affected version is high (and notifies):
     /// `matching::EPSS_THRESHOLD` unless the settings choose another, from
-    /// 0.001 to 0.5 (`EPSS_THRESHOLDS`).
+    /// 0.001 to 0.5 (`EPSS_THRESHOLDS`). A share of one, as EPSS publishes
+    /// it: the settings give it in per cent (`epss_threshold_percent`).
     pub epss_threshold: f64,
     /// Strict privacy: the update wait and the pins stop telling the release
     /// server what is found or pinned here, at a cost. The release of
@@ -190,6 +191,12 @@ pub const DELAY_DAYS: std::ops::RangeInclusive<i64> = 1..=365;
 /// What `epss_threshold` may be: below 0.001 every scored vulnerability
 /// would notify, above 0.5 almost none (FIRST: 50% leaves out 98.8%).
 pub const EPSS_THRESHOLDS: std::ops::RangeInclusive<f64> = 0.001..=0.5;
+
+/// The same bounds as the settings write them (`epss_threshold_percent`):
+/// in per cent, as people read EPSS, while EPSS publishes a share of one.
+/// The name says the unit, so a "0.1" copied from a text about EPSS shares
+/// is not taken for 10%.
+pub const EPSS_PERCENT: std::ops::RangeInclusive<f64> = 0.1..=50.0;
 
 impl Default for Config {
     fn default() -> Self {
@@ -430,11 +437,17 @@ pub fn read_config(path: Option<&Path>) -> Result<Config, SourceError> {
                 | "classifier"
                 | "cve_records"
                 | "nvd"
-                | "epss_threshold"
+                | "epss_threshold_percent"
                 | "update_delay_days"
                 | "strict_privacy"
                 | "ignore"
         ) {
+            if key == "epss_threshold" {
+                return bad(
+                    "epss_threshold is now epss_threshold_percent, in per cent: 0.1 there is 10 here"
+                        .into(),
+                );
+            }
             return bad(format!("unknown entry {}", clean(key, 40)));
         }
     }
@@ -578,12 +591,16 @@ pub fn read_config(path: Option<&Path>) -> Result<Config, SourceError> {
         Some(Value::Bool(b)) => cfg.strict_privacy = *b,
         Some(_) => return bad("strict_privacy: true or false".into()),
     }
-    match user.get("epss_threshold") {
+    match user.get("epss_threshold_percent") {
         None | Some(Value::Null) => {}
-        Some(Value::Number(n)) if n.as_f64().is_some_and(|x| EPSS_THRESHOLDS.contains(&x)) => {
-            cfg.epss_threshold = n.as_f64().unwrap_or(crate::matching::EPSS_THRESHOLD);
+        Some(Value::Number(n)) if n.as_f64().is_some_and(|x| EPSS_PERCENT.contains(&x)) => {
+            cfg.epss_threshold = n
+                .as_f64()
+                .map_or(crate::matching::EPSS_THRESHOLD, |p| p / 100.0);
         }
-        Some(_) => return bad("epss_threshold: a number from 0.001 to 0.5".into()),
+        Some(_) => {
+            return bad("epss_threshold_percent: a percentage from 0.1 to 50".into());
+        }
     }
     match user.get("update_delay_days") {
         None | Some(Value::Null) => {}

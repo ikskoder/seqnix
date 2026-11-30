@@ -413,7 +413,7 @@ pub fn summary_bits(f: &Map) -> Result<Vec<String>, SourceError> {
             }
         }
         if let Some(b) = best.filter(|b| *b >= epss_threshold_used()) {
-            bits.push(format!("EPSS {b:.2}"));
+            bits.push(format!("EPSS {}", percent(b)));
         }
     }
     if f.get("needs_reboot").is_some_and(Value::truthy) {
@@ -465,7 +465,7 @@ pub const LABEL_HELP: [(&str, &str); 12] = [
     ),
     (
         "EPSS and a number",
-        "EPSS is an estimate, from 0 to 1, of how likely it is that attackers start using this vulnerability in the next 30 days. It is shown from the score set in the settings up (0.10 by default), which is higher than for most vulnerabilities.",
+        "EPSS is an estimate, from 0 to 100%, of how likely it is that attackers start using this vulnerability in the next 30 days. It is shown from the score set in the settings up (10% by default), which is higher than for most vulnerabilities.",
     ),
     (
         "malicious code",
@@ -508,6 +508,18 @@ pub const LABEL_HELP: [(&str, &str); 12] = [
         "You chose to hide this finding. It comes back when its level rises.",
     ),
 ];
+
+/// An EPSS score (0 to 1) as people read it: a percentage rounded to a
+/// tenth, without a trailing ".0" (0.1 is "10%", 0.0028 is "0.3%"), the way
+/// the report's `pct` writes it.
+pub fn percent(score: f64) -> String {
+    let p = (score * 1000.0).round() / 10.0;
+    if p.fract() == 0.0 {
+        format!("{p:.0}%")
+    } else {
+        format!("{p:.1}%")
+    }
+}
 
 /// What one label of `summary_bits` means: its text in `LABEL_HELP`.
 pub fn label_help(label: &str) -> Option<&'static str> {
@@ -1573,7 +1585,7 @@ pub fn finding_links(v: &View, f: &Map) -> Result<Vec<(String, String, String)>,
             format!("issue #{n}"),
             format!("https://github.com/NixOS/nixpkgs/issues/{n}"),
             format!(
-                "as of {}: {state}; this does not mean it is fixed",
+                "GitHub on {}: {state}; this does not mean it is fixed",
                 v.local_day(refs.get("gh_seen"))
             ),
         ));
@@ -1989,7 +2001,8 @@ pub fn card_lines(
         if let Some((score, pct)) = c.epss {
             let pct = (pct * 100.0).min(99.9);
             parts.push(format!(
-                "EPSS {score:.3} (higher than {pct:.1}% of vulnerabilities)"
+                "EPSS {} (higher than {pct:.1}% of vulnerabilities)",
+                percent(score)
             ));
         }
         if let Some((score, av)) = c.cvss {
@@ -2253,7 +2266,7 @@ pub fn card_lines(
             out.push(format!("{b}Ignored for every user{reason}"));
         } else {
             out.push(format!(
-                "{b}Ignored{reason} (since {})",
+                "{b}Ignored{reason} (set on {})",
                 v.local_day(ig.get("at"))
             ));
         }
@@ -2737,8 +2750,20 @@ mod tests {
             .find(|(k, _)| *k == "EPSS and a number")
             .map(|(_, t)| *t)
             .unwrap_or_default();
-        let shown = format!("({:.2} by default)", crate::matching::EPSS_THRESHOLD);
+        let shown = format!(
+            "({} by default)",
+            super::percent(crate::matching::EPSS_THRESHOLD)
+        );
         assert!(text.contains(&shown), "{text}");
+    }
+
+    #[test]
+    fn epss_reads_as_a_percentage() {
+        let got: Vec<String> = [0.1, 0.04, 0.008, 0.0028, 0.61074, 0.0004, 1.0]
+            .into_iter()
+            .map(super::percent)
+            .collect();
+        assert_eq!(got, ["10%", "4%", "0.8%", "0.3%", "61.1%", "0%", "100%"]);
     }
 
     /// The usual pairs after `nixos-rebuild switch` (old version only in

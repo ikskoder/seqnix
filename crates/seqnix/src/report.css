@@ -37,6 +37,8 @@ a{color:var(--accent)}
 .health.good{color:var(--ok);border-color:var(--ok);background:var(--ok-bg)}
 .health.bad{color:var(--high);border-color:var(--high);background:var(--high-bg);font-weight:600}
 .health.unknown{color:var(--mut);display:inline-flex;align-items:center}
+.box.demo{border-color:var(--title)}
+.box.demo p{margin:0}
 .banner{border:1px solid var(--crit);background:var(--crit-bg);color:var(--crit);border-radius:10px;padding:10px 14px;margin:12px 0;font-weight:600}
 .box{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin:12px 0}
 .seg{display:inline-flex;border:1px solid var(--edge);border-radius:8px;overflow:hidden;background:var(--card)}
@@ -211,13 +213,12 @@ button.app:hover{background:var(--soft)}button.app:focus-visible{outline:2px sol
 .hwhat{display:flex;flex-wrap:wrap;gap:0 10px;align-items:baseline}
 .hlv{display:inline-flex;flex-wrap:wrap;gap:4px 6px;align-items:baseline}
 .links{display:grid;grid-template-columns:max-content max-content;gap:6px 6px;align-items:center}
-/* A "?" with its explanation: shown while the pointer is over it, while it has the focus, and after a click until the next click or Esc */
+/* A "?" with its explanation: shown while the mouse is over either (class hov, set by report.js, which keeps it a moment after the pointer leaves), while the "?" has the focus, and after a click until the next click or Esc */
 .hint{position:relative;display:inline-flex;vertical-align:middle;margin-left:6px}
 .q{display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;padding:0;border:1px solid var(--edge);border-radius:50%;background:var(--card);color:var(--mut);font-size:11px;font-weight:700;line-height:1;cursor:help;text-transform:none;letter-spacing:0}
 .q:hover{border-color:var(--accent);color:var(--accent)}
 .pop{display:none;position:fixed;left:0;top:0;z-index:30;width:440px;max-width:calc(100vw - 16px);overflow:auto;overscroll-behavior:contain;grid-template-columns:max-content minmax(0,1fr);gap:6px 12px;align-items:baseline;padding:10px 12px;border-radius:8px;background:var(--card);color:var(--fg);border:1px solid var(--edge);font-size:13px;line-height:1.45;font-weight:400;text-transform:none;letter-spacing:0;text-align:left;box-shadow:0 4px 16px rgba(0,0,0,.18)}
-@media (hover:hover){.hint:not(.off):hover .pop{display:grid}}
-.hint:not(.off):has(.q:focus-visible) .pop,.hint.on .pop{display:grid}
+.hint.hov:not(.off) .pop,.hint:not(.off):has(.q:focus-visible) .pop,.hint.on .pop{display:grid}
 .pl{grid-column:1/-1}
 .pg{display:contents}
 .pg>:first-child{grid-column:1;justify-self:start}

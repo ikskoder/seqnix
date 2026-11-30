@@ -639,7 +639,19 @@ pub fn build_report(
         "header_md".into(),
         s(clean_block(&export_header(v, status)?.join("\n"))),
     );
-    data.insert("tag".into(), s(random_tag()?));
+    // A demo page (`SEQNIX_TEST_DEMO`, which only `just demo-page` sets,
+    // never a field of the state: a real report must never stop counting
+    // time): the page counts from when it was built instead of the reader's
+    // clock, made-up CVE numbers get no links, and the tag is fixed, so the
+    // same state gives the same bytes (docs/demo.html is kept current).
+    let demo = std::env::var_os("SEQNIX_TEST_DEMO").is_some_and(|x| !x.is_empty());
+    data.insert("demo".into(), Value::Bool(demo));
+    let tag = if demo {
+        "demo".to_string()
+    } else {
+        random_tag()?
+    };
+    data.insert("tag".into(), s(tag));
     Ok(page_html(
         "seqnix",
         &[REPORT_CSS],
@@ -798,7 +810,7 @@ mod tests {
             "malicious code",
             "possible malicious code",
             "exploited since 2026-10-27",
-            "EPSS 0.31",
+            "EPSS 31%",
             "fixed after a reboot",
             "fixed in the built generation, a reboot is needed",
             "fixed in 6.18.60",

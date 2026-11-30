@@ -151,8 +151,8 @@ fn raw_settings(bytes: &[u8]) -> Raw {
             }
             // Kept as written, the page judges the number (1 to 365); null is
             // no wait, nothing to keep and nothing dropped.
-            // Kept as written, the page judges the number (0.001 to 0.5).
-            ("epss_threshold", Value::Number(_)) => {
+            // Kept as written, the page judges the number (0.1 to 50 per cent).
+            ("epss_threshold_percent", Value::Number(_)) => {
                 raw.settings.insert(k.to_string(), x.clone());
             }
             ("update_delay_days", Value::Null) => {}

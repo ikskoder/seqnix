@@ -25,7 +25,7 @@ let
     "nvd"
     "ignore"
     "update_delay_days"
-    "epss_threshold"
+    "epss_threshold_percent"
     "strict_privacy"
   ];
   knownClassifier = [
@@ -56,7 +56,7 @@ let
     // lib.optionalAttrs (s ? nvd) { inherit (s) nvd; }
     // lib.optionalAttrs (s ? ignore) { inherit (s) ignore; }
     // lib.optionalAttrs (s ? update_delay_days) { updateDelayDays = s.update_delay_days; }
-    // lib.optionalAttrs (s ? epss_threshold) { epssThreshold = s.epss_threshold; }
+    // lib.optionalAttrs (s ? epss_threshold_percent) { epssThresholdPercent = s.epss_threshold_percent; }
     // lib.optionalAttrs (s ? strict_privacy) { strictPrivacy = s.strict_privacy; }
     // lib.optionalAttrs (s ? classifier) {
       # Not an attribute set: left for the module system to refuse.

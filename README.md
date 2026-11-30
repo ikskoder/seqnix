@@ -1,12 +1,14 @@
 <h1 align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="crates/seqnix/src/seqnix-mark-dark.svg"><img src="crates/seqnix/src/seqnix-mark-light.svg" alt="" width="64" align="absmiddle"></picture> Seqnix</h1>
 
-<p align="center">A vulnerability scanner for NixOS that stays quiet until something really needs your attention.</p>
+<p align="center">A vulnerability scanner for NixOS that stays quiet until something actually needs your attention.</p>
 
-Seqnix reports a vulnerability only when it is a real threat to your NixOS machine: it is already being exploited (the CISA KEV catalogue) or likely to be soon (a high EPSS score, a forecast for the next 30 days), and the affected version is installed on it. It also looks for compromised releases, a backdoor shipped inside the package itself. Everything else goes into the history and makes no noise.
+Run an ordinary vulnerability scanner on a NixOS desktop and you get hundreds of matches of the kind "this package name is in a vulnerability database". Taken seriously, they say you have to update around the clock or the machine is lost. Almost none of them needs action, so after a week nobody opens the report.
 
-An ordinary scanner on a desktop NixOS finds hundreds of matches of the kind "this package name is in a vulnerability database". Taken seriously, they say you have to update around the clock or the machine is lost. Almost none of them needs any action, so people stop reading such reports. Seqnix takes the same input data and notifies about a handful. For each finding it shows which programs use the affected version and whether an update of your channel fixes it. Critical and high findings arrive as desktop notifications, medium and low ones wait in the report and the history.
+Seqnix starts from the same public advisories and notifies you about a handful. It speaks up only when an affected version is installed on your machine and the bug is already being exploited in the wild (the CISA KEV catalogue), is likely to be exploited within 30 days (a high EPSS score), or the release itself was compromised (a backdoor shipped inside the package). For each finding it shows which programs use the affected version and whether updating your channel actually fixes it. Critical and high findings arrive as desktop notifications, while medium and low ones wait quietly in the report and the history.
 
-**What it needs and what it sees.** NixOS with flakes turned on (tested on 26.05), on `x86_64-linux` or `aarch64-linux`. It checks the packages of your NixOS system (the running, the booted and the next generation) and the running kernel, not user profiles, containers, Flatpak, AppImage or project dependencies such as Cargo and npm. It is free, needs no account or API key, and your package list never leaves the machine. An early alpha, written by an AI agent: see [Status](#status-an-early-alpha-written-by-an-ai-agent).
+**What it needs and what it sees.** NixOS with flakes turned on (tested on 26.05), on `x86_64-linux` or `aarch64-linux`. It checks the packages of your NixOS system (the running, the booted and the next generation) and the running kernel, not user profiles, containers, Flatpak, AppImage or project dependencies such as Cargo and npm. It is free, needs no account or API key, and your package list never leaves the machine. Early alpha, written by an AI agent: see [Status](#status-an-early-alpha-written-by-an-ai-agent).
+
+See what it reports before installing anything in the [demo report](https://ikskoder.github.io/seqnix/demo.html) (a made-up desktop built from real nixpkgs security tracker issues, real exploited CVEs and the versions those releases held), or generate a config or a one-off try command in your browser on the [settings page](https://ikskoder.github.io/seqnix/).
 
 ```mermaid
 block-beta
@@ -66,8 +68,8 @@ While it is an alpha, nothing is promised to stay compatible between releases: s
 
 Seqnix reads the Nix store closures of the active system (`/run/current-system`), the booted system (`/run/booted-system`), and the latest built system generation (`/nix/var/nix/profiles/system`). An older version can still matter after a switch, and a fix in the next boot may still need a reboot. The kernel check uses the running kernel version and the kernels of these generations. Packages installed only in a separate user profile are outside this inventory.
 
-- **Critical** includes a CISA KEV entry with an affected version, or a record that Seqnix reads as describing a compromised release with an affected version. Without the optional model this reading is a built-in phrase pattern, so a hit of the pattern makes a finding critical when the version is affected and high when the version is unclear, with no KEV entry needed (see "Optional: a model that judges the wording"). For kernel KEV entries with version ranges, this level requires an affected kernel in the active or booted system.
-- **High** includes an affected version with an EPSS score of at least 10%, or an affected version of certain internet-facing packages with a network attack vector and CVSS 9.0 or higher. It also includes cases that warrant a manual check, such as a KEV entry whose affected version could not be confirmed.
+- **Critical** includes a CISA KEV entry with an affected version, or a record that Seqnix reads as describing a compromised release with an affected version. Without the optional model this reading is a built-in phrase pattern, so a hit of the pattern makes a finding critical when the version is affected and high when the version is unclear, with no KEV entry needed (see [Optional: a model that judges the wording](#optional-a-model-that-judges-the-wording)). For kernel KEV entries with version ranges, this level requires an affected kernel in the active or booted system.
+- **High** includes an affected version with an EPSS score of at least 10% by default (configurable with `services.seqnix.epssThresholdPercent`, or `epss_threshold_percent` in JSON, from 0.1 to 50), or an affected version of certain internet-facing packages with a network attack vector and CVSS 9.0 or higher. It also includes cases that warrant a manual check, such as a KEV entry whose affected version could not be confirmed.
 - **Medium and low** include other tracker matches and installed versions that nixpkgs marks insecure. The report includes the reason for the level and the evidence for the version verdict.
 
 Notifications are sent for new or escalated open critical and high findings. Open critical findings get a reminder after seven days. If more than three days pass without a full check, Seqnix also warns that the data is stale. The status and the HTML report show failures by source. When a fetch fails, Seqnix can use a valid cached copy. A failed fetch or an unreadable cache alone is insufficient evidence to close a finding.
@@ -82,7 +84,7 @@ flowchart LR
     kev["CISA KEV"]
     kernel["kernel.org"]
     epss["EPSS"]
-    channels["Configured channels<br/>and optional pins"]
+    channels["Configured channels,<br/>update wait and pins"]
     index["Release package index<br/>(packages.json)"]
 
     tracker -->|"Package and version constraints"| affected["Is the installed<br/>version affected?"]
@@ -95,7 +97,7 @@ flowchart LR
 
     kev -->|"Observed exploitation"| risk["How urgent is<br/>this finding?"]
     epss -->|"Chance of exploitation in 30 days"| risk
-    tracker -->|"Wording that says the release itself was compromised"| risk
+    tracker -->|"CVSS score, and wording that says<br/>the release was compromised"| risk
 
     channels -->|"Select releases"| index
     index -->|"Package names and insecure versions"| affected
@@ -147,9 +149,9 @@ What it needs:
 - Flakes: the `nix-command` and `flakes` features turned on. A configuration without flakes is not supported.
 - For notifications, a desktop notification service. GNOME and KDE have one. On sway, Hyprland and other window managers, run one such as mako or dunst, or notifications do not appear.
 
-You can prepare the settings before installing, on the [settings page](https://ikskoder.github.io/seqnix/). It runs in your browser: your `flake.lock` is read there to list its nixpkgs inputs, and nothing you choose is sent anywhere. It gives the `services.seqnix` block to paste. Its tab "Try it first" gives instead a command that checks this computer once with those settings, straight from GitHub, without installing anything, and the command that removes what the try left.
+You can prepare the settings before installing, on the [settings page](https://ikskoder.github.io/seqnix/). It runs in your browser: your `flake.lock` is read there to list its nixpkgs inputs, and nothing you choose is sent anywhere. It gives the `services.seqnix` block to paste. Its tab "Try it first" gives instead a command that checks this computer once with those settings, straight from GitHub, without installing anything, and the command that removes what the try left. That command reads the nixpkgs security tracker only 10 days back instead of 90: volunteers run the tracker, and many people trying Seqnix at the same time must not overload it.
 
-For a one-off scan without installing anything, run `nix run github:ikskoder/seqnix -- check` (with flakes turned off: `nix --extra-experimental-features "nix-command flakes" run github:ikskoder/seqnix -- check`). It prints the status and the findings when it is done. The first run downloads about 250 MB (the NVD feeds), reads the tracker slowly on purpose (2.5 seconds between pages), and can take from several minutes to half an hour. It may say the check is incomplete: it fetches only part of the first data, and the next run goes on from there. It keeps its data in `~/.local/state/seqnix` and `~/.cache/seqnix`, and it may show a desktop notification. Delete both folders to remove every file it keeps (the build itself stays in the Nix store until the next garbage collection).
+For a one-off scan without installing anything, run `nix run github:ikskoder/seqnix -- check` (with flakes turned off: `nix --extra-experimental-features "nix-command flakes" run github:ikskoder/seqnix -- check`). It prints the status and the findings when it is done. The first run downloads about 250 MB (the NVD feeds), reads the tracker slowly on purpose (2.5 seconds between pages), and can take from several minutes to half an hour (add `--backfill-days 10` to read only 10 days of tracker history instead of 90). It may say the check is incomplete: it fetches only part of the first data, and the next run goes on from there. It keeps its data in `~/.local/state/seqnix` and `~/.cache/seqnix`, and it may show a desktop notification. Delete both folders to remove every file it keeps (the build itself stays in the Nix store until the next garbage collection).
 
 There is no binary cache: whenever your nixpkgs changes, the build compiles the tool and runs its tests against it, which takes a minute or two.
 
@@ -334,7 +336,7 @@ nix build .#seqnix
 
 Both commands require the unit tests, the CLI selftest and the offline scenarios to pass. `nix flake check` also opens the report and settings pages in headless Chromium, checks formatting, runs Clippy, and verifies the Nix option rules against the settings samples. The page check is not part of the package, so an installation never downloads a browser.
 
-Without Nix, use the Rust toolchain specified in [Cargo.toml](Cargo.toml) with rustfmt and Clippy, plus `just`, Python 3, curl 8.3 or later, gzip, and Chromium.
+Without Nix, use the Rust toolchain specified in [Cargo.toml](Cargo.toml) with rustfmt and Clippy, plus `just`, Python 3, curl 8.3 or later, gzip, brotli, and Chromium.
 
 ```bash
 just rust       # formatting, the lints that refuse panics, the unit tests

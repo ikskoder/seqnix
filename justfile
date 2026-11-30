@@ -222,6 +222,23 @@ web-page:
     : > docs/.nojekyll
     echo "docs/index.html: $(wc -c < docs/index.html) bytes"
 
+# docs/demo.html, the demo report of the project's website: the state of
+# tests/demo_fixture.py (a desktop as it stood on 2026-11-29) through the
+# report, after any change of the report or of that state. page_check fails
+# until it has run.
+demo-page:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cargo build --quiet --locked --release --bin seqnix
+    d=$(mktemp -d "${TMPDIR:-/tmp}/demo-page.XXXXXX")
+    trap 'rm -rf "$d"' EXIT
+    python3 -I tests/demo_fixture.py "$d/state" > /dev/null
+    echo '{}' > "$d/config.json"
+    env -u SEQNIX_SHARED_STATE -u SEQNIX_ROLE SEQNIX_STATE="$d/state" SEQNIX_CACHE="$d/cache" SEQNIX_CONFIG="$d/config.json" \
+        SEQNIX_TEST_NOW=2026-11-29T16:00:00Z SEQNIX_TEST_DEMO=1 TZ=UTC "${CARGO_TARGET_DIR:-$PWD/target}/release/seqnix" html > /dev/null
+    install -m 644 "$d/state/report.html" docs/demo.html
+    echo "docs/demo.html: $(wc -c < docs/demo.html) bytes"
+
 # What one check costs on data of a real machine's size, offline (tests/measure.py):
 # time, CPU, memory peak, disk written, state and cache sizes of a first check,
 # the next day's and a retry. Synthetic names, real sizes.

@@ -298,12 +298,12 @@ def t_text_to_share_says_ignored_but_not_why(e):
     assert e.run("ignore", ssh["id"], "--reason", "ZZWHY my own note").returncode == 0
     assert "ZZWHY" in e.run("show", ssh["id"]).stdout
     out = e.run("export", "--all").stdout
-    assert "Ignored (since" in out and "ZZWHY" not in out, out
+    assert "Ignored (set on" in out and "ZZWHY" not in out, out
     e.run("html")
     with open(os.path.join(e.state, "report.html"), encoding="utf-8") as fh:
         data = json.loads(re.search(r'<script type="application/json" id="data">(.*?)</script>', fh.read(), re.S).group(1))
     card = next(x for x in data["findings"] if x["id"] == ssh["id"])
-    assert "Ignored (since" in card["md"] and "ZZWHY" not in card["md"], card["md"]
+    assert "Ignored (set on" in card["md"] and "ZZWHY" not in card["md"], card["md"]
     assert dict(card["lines"]).get("Ignored", "").startswith("ZZWHY my own note"), ("the page itself shows the reason", card["lines"])
 
 
@@ -2054,8 +2054,9 @@ def t_a_check_says_what_it_cost(e):
 
 
 def t_epss_threshold_is_the_users_choice(e):
-    """An affected version notifies from the EPSS score the settings choose
-    (0.1 by default): a score of 0.05 is high with 0.04, not with the default."""
+    """An affected version notifies from the EPSS score the settings choose,
+    in per cent (10 by default): a score of 0.05 is high with 4%, not with the
+    default."""
     e.issues = [issue(51, "CVE-2026-0051", "bar", ["<2.0"], "1.0")]
     e.issues[0]["suggestions"][0]["metrics"][0]["vector_string"] = "CVSS:3.1/AV:L/AC:L"
     e.write()
@@ -2064,10 +2065,20 @@ def t_epss_threshold_is_the_users_choice(e):
         f.write("\n".join(rows) + "\n")
     e.check()
     assert e.find("bar")["level"] != "high", e.find("bar")
-    e.put("config.json", {"channels": {"stable": "nixos-26.05"}, "epss_threshold": 0.04})
+    e.put("config.json", {"channels": {"stable": "nixos-26.05"}, "epss_threshold_percent": 4})
     e.check()
     assert e.find("bar")["level"] == "high", e.find("bar")
     assert e.status()["epss_threshold"] == 0.04, e.status().get("epss_threshold")
+    # The setting is in per cent and says so: the older name, a share of one,
+    # is no silent 0.04 per cent but an error that names the new one.
+    e.put("config.json", {"channels": {"stable": "nixos-26.05"}, "epss_threshold": 0.04})
+    e.check()
+    detail = e.status()["sources"]["settings"]
+    assert detail["ok"] is False and "epss_threshold_percent" in json.dumps(detail), detail
+    for bad in (0.05, 60, "4"):
+        e.put("config.json", {"channels": {"stable": "nixos-26.05"}, "epss_threshold_percent": bad})
+        e.check()
+        assert e.status()["sources"]["settings"]["ok"] is False, bad
 
 
 def t_programs_that_read_strangers_input_weigh_alike(e):

@@ -71,8 +71,8 @@ function fromSettings(c) {
     delay: typeof c.update_delay_days === 'number' ? String(c.update_delay_days) : '',
     // The EPSS score from which an affected version notifies, as typed;
     // empty: the default. A value that is not a number is kept as a problem.
-    epss: typeof c.epss_threshold === 'number' ? String(c.epss_threshold) : '',
-    epssBad: c.epss_threshold !== undefined && c.epss_threshold !== null && typeof c.epss_threshold !== 'number',
+    epss: typeof c.epss_threshold_percent === 'number' ? String(c.epss_threshold_percent) : '',
+    epssBad: c.epss_threshold_percent !== undefined && c.epss_threshold_percent !== null && typeof c.epss_threshold_percent !== 'number',
     delayBad: c.update_delay_days !== undefined && c.update_delay_days !== null && typeof c.update_delay_days !== 'number',
     // The most texts asked about in one check, as typed. A value that is not
     // a number is kept to be shown as a problem.
@@ -81,6 +81,13 @@ function fromSettings(c) {
   };
 }
 
+// The EPSS threshold as typed ("10", "4 %", "0.8%"): the percentage, or null
+// for anything else than 0.1 to 50 (config.rs EPSS_PERCENT).
+function epssPercent(typed) {
+  var m = /^([0-9]*\.?[0-9]+) ?%?$/.exec(typed);
+  var p = m ? Number(m[1]) : NaN;
+  return p >= 0.1 && p <= 50 ? p : null;
+}
 var CONTROL = /[\u0000-\u001f\u007f]/;
 function urlProblem(provider, url) {
   var re = RE['url_' + provider];
@@ -221,9 +228,9 @@ function validate(st) {
     if (!err.lock_file && st.lockFile && nixosPath(st.lockFile)) err.lock_file = nixosPath(st.lockFile);
     if (!err['classifier.key_file'] && st.provider && st.keyFile && nixosPath(st.keyFile)) err['classifier.key_file'] = nixosPath(st.keyFile);
   }
-  if (st.epssBad) err.epss_threshold = 'your file has something other than a number here: type it, or leave it empty for 0.1';
-  else if (st.epss !== '' && !(/^[0-9]*\.?[0-9]+$/.test(st.epss) && Number(st.epss) >= 0.001 && Number(st.epss) <= 0.5)) {
-    err.epss_threshold = 'a number from 0.001 to 0.5, or empty for 0.1';
+  if (st.epssBad) err.epss_threshold_percent = 'your file has something other than a number here: type it, or leave it empty for 10%';
+  else if (st.epss !== '' && epssPercent(st.epss) === null) {
+    err.epss_threshold_percent = 'a percentage from 0.1 to 50, or empty for 10%';
   }
   if (st.delayBad) err.update_delay_days = 'your file has something other than a number here: type the days, or leave it empty';
   else if (st.delay !== '' && !(/^[0-9]{1,3}$/.test(st.delay) && Number(st.delay) >= 1 && Number(st.delay) <= 365)) {
@@ -260,7 +267,7 @@ function snippetNix(st) {
       return '    { key = ' + nixString(e.key || '') + '; level = ' + nixString(e.level || '') + '; reason = ' + nixString(e.reason || '') + '; }\n';
     }).join('') + '  ]']);
   }
-  if (st.epss !== '' && Number(st.epss) !== 0.1) out.push(['epssThreshold', String(Number(st.epss))]);
+  if (st.epss !== '' && epssPercent(st.epss) !== 10) out.push(['epssThresholdPercent', String(epssPercent(st.epss))]);
   if (st.delay !== '') out.push(['updateDelayDays', String(Number(st.delay))]);
   if (st.provider) {
     var cl = [['provider', nixString(st.provider)]];
@@ -290,7 +297,7 @@ function snippetJson(st) {
   if (!st.nvd) c.nvd = false;
   if (st.strict) c.strict_privacy = true;
   if (st.ignore.length) c.ignore = st.ignore.map(function (e) { return {key: e.key, level: e.level, reason: e.reason}; });
-  if (st.epss !== '' && Number(st.epss) !== 0.1) c.epss_threshold = Number(st.epss);
+  if (st.epss !== '' && epssPercent(st.epss) !== 10) c.epss_threshold_percent = epssPercent(st.epss);
   if (st.delay !== '') c.update_delay_days = Number(st.delay);
   if (st.provider) {
     c.classifier = {provider: st.provider};
@@ -351,6 +358,13 @@ function selftest() {
     ['x', false], ['', false], [new Array(5001).join('9') + 'x', false]].forEach(function (c) {
     if (intervalOk(c[0]) !== c[1]) bad.push('the timer check says ' + !c[1] + ' for ' + JSON.stringify(c[0].slice(0, 20)));
   });
+  // The EPSS threshold as typed, with or without the sign.
+  [['10', 10], ['4', 4], ['0.8', 0.8], ['0.1', 0.1], ['50', 50], ['4%', 4], ['4 %', 4], ['.5', 0.5],
+    ['0.05', null], ['51', null], ['4 4', null], ['4%%', null], ['x', null], ['', null]].forEach(function (c) {
+    if (epssPercent(c[0]) !== c[1]) bad.push('the EPSS percentage ' + JSON.stringify(c[0]) + ' reads as ' + epssPercent(c[0]) + ', not ' + c[1]);
+  });
+  if (snippetNix(fromSettings({epss_threshold_percent: 4})).indexOf('epssThresholdPercent = 4;') < 0) bad.push('4% is not written as 4');
+  if (snippetNix(fromSettings({epss_threshold_percent: 10})).indexOf('epssThreshold') >= 0) bad.push('the default 10% is written out');
   var nix = snippetNix(fromSettings({channels: {stable: 'nixos-26.05'}}));
   if (!/\n  # interval: keep your own line here if you set one\n};\n$/.test(nix)) bad.push('the timer line of the snippet is misplaced: ' + nix);
   // The reader's choice of colours wins over the system's, both ways.
@@ -876,8 +890,9 @@ function chooseTarget(t) {
   if (outNote) {
     outNote.textContent = t === 'try'
       ? 'Paste this into a terminal (bash or zsh). It builds seqnix with its tests (a minute or two), then checks this computer and opens the report. ' +
-        'The first check downloads about 250 MB and reads the nixpkgs tracker slowly on purpose: several minutes. It reads the tracker only ' + TRY_DAYS + ' days back, ' +
-        'an installation reads 90 and goes on from what this check fetched. It may show a desktop notification. Nothing else is installed or changed.'
+        'The first check downloads about 250 MB and reads the nixpkgs tracker slowly on purpose: several minutes. It reads the tracker only ' + TRY_DAYS + ' days back: ' +
+        'volunteers run the tracker, and many people trying seqnix at the same time must not overload it. ' +
+        'An installation reads 90 days and goes on from what this check fetched. It may show a desktop notification. Nothing else is installed or changed.'
       : t === 'json'
       ? 'Save this as ~/.config/seqnix/config.json. The timer is not part of this file.'
       : 'Replace your whole services.seqnix block with this, then rebuild' + (t === 'nixos' ? ' (nixos-rebuild switch)' : ' (home-manager switch, or nixos-rebuild switch when home-manager is part of your system)') +
@@ -931,17 +946,17 @@ root.appendChild(section('Flake lock file',
     'What is asked for depends on the lock file and the channels only, never on what is installed here.')));
 var EPSS_URL = 'https://www.first.org/epss/using-epss';
 root.appendChild(section('Likely attacks',
-  'EPSS estimates, from 0 to 1, how likely it is that attackers start using a vulnerability in the next 30 days. ' +
-  'When the installed version is affected and the score is at least this number, the finding is high and you get a notification.',
-  field('Notify from', 'From 0.001 to 0.5. Empty: 0.1.',
-    h('input.text.short', {type: 'text', id: 'epss_threshold', value: st.epss, inputmode: 'decimal', placeholder: '0.1',
-      'aria-describedby': 'msg-epss_threshold', oninput: function (e) { st.epss = e.target.value.trim(); st.epssBad = false; update(); }}), 'epss_threshold'),
+  'EPSS estimates, from 0 to 100%, how likely it is that attackers start using a vulnerability in the next 30 days. ' +
+  'When the installed version is affected and the score is at least this much, the finding is high and you get a notification.',
+  field('Notify from', 'A percentage from 0.1 to 50. Empty: 10%.',
+    h('span.unit', null, h('input.text.short', {type: 'text', id: 'epss_threshold_percent', value: st.epss, inputmode: 'decimal', placeholder: '10',
+      'aria-describedby': 'msg-epss_threshold_percent', oninput: function (e) { st.epss = e.target.value.trim(); st.epssBad = false; update(); }}), h('span', null, '%')), 'epss_threshold_percent'),
   h('div.help.mut', null,
     h('p', null, 'The usual choices, and who argues for them:'),
     h('ul', null,
-      h('li', null, '0.1, the default: quiet. Only vulnerabilities clearly more likely to be attacked than most notify. Chosen for a desktop, where every notification should matter.'),
-      h('li', null, '0.04: the FIRST EPSS team gives this as the same amount of work as acting on every vulnerability rated critical by CVSS, about the top tenth. More notifications, and more of what gets attacked is caught early.'),
-      h('li', null, '0.008: their equivalent of acting on CVSS high and critical, about the top half. Too many to be told of on a desktop; for a server someone looks after daily.')),
+      h('li', null, '10%, the default: quiet. Only vulnerabilities clearly more likely to be attacked than most notify. Chosen for a desktop, where every notification should matter.'),
+      h('li', null, '4%: the FIRST EPSS team gives this as the same amount of work as acting on every vulnerability rated critical by CVSS, about the top tenth. More notifications, and more of what gets attacked is caught early.'),
+      h('li', null, '0.8%: their equivalent of acting on CVSS high and critical, about the top half. Too many to be told of on a desktop; for a server someone looks after daily.')),
     h('p', null, 'FIRST says the choice is your own and is best adjusted over time, not picked by feel: ',
       h('a', {href: EPSS_URL, target: '_blank', rel: 'noopener noreferrer'}, 'using EPSS'), '.'))));
 root.appendChild(section('Update lag',
