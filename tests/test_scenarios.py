@@ -2420,6 +2420,8 @@ def t_long_record_run_says_how_far_it_is(e):
     tty = e.run_tty("check", "--name-match", "skip")
     bar = "  CVE records      ["
     assert "asking for 30 records" in tty and tty.count(bar) == 30, repr(tty[-2000:])
+    # One line: the step says what it asks for, then the bar takes its place.
+    assert "  CVE records      asking for 30 records\u2026" in tty and "CVE records: asking" not in tty, repr(tty[-2000:])
     assert "] 29 of 30" in tty and "25 of 30 asked" not in tty, repr(tty[-2000:])
     shown = screen(tty)
     assert not [l for l in shown if bar in l], shown

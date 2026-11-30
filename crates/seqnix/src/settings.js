@@ -303,6 +303,29 @@ function snippetJson(st) {
   return JSON.stringify(c, null, 2) + '\n';
 }
 
+// ── Trying it without installing (the website only) ─────────────────────
+// A command for bash or zsh: the settings as a file of their own, then one
+// check and the report from the flake on GitHub. The data goes where an
+// installation with home-manager keeps it, so an installation after a try
+// goes on from it; the tracker is read 10 days back instead of 90 for a
+// first look (an installation reads the rest). Nothing is installed and no
+// file of the user's configuration is written.
+var TRY_FLAKE = 'github:ikskoder/seqnix';
+var TRY_DAYS = 10;
+function shellQuote(text) { return "'" + text.split("'").join("'\\''") + "'"; }
+function snippetTry(st) {
+  var json = JSON.stringify(JSON.parse(snippetJson(st)));
+  var nix = "nix --extra-experimental-features 'nix-command flakes' run " + TRY_FLAKE + ' --';
+  return [
+    'f="${TMPDIR:-/tmp}/seqnix-try.json"',
+    'printf \'%s\\n\' ' + shellQuote(json) + ' > "$f"',
+    'SEQNIX_CONFIG="$f" ' + nix + ' check --backfill-days ' + TRY_DAYS,
+    'SEQNIX_CONFIG="$f" ' + nix + ' html --open'
+  ].join('\n') + '\n';
+}
+// Everything a try leaves outside the Nix store, and only that.
+var TRY_CLEAN = 'rm -rf "${XDG_STATE_HOME:-$HOME/.local/state}/seqnix" "${XDG_CACHE_HOME:-$HOME/.cache}/seqnix" "${TMPDIR:-/tmp}/seqnix-try.json"\n';
+
 // ── Self-test ────────────────────────────────────────────────────────────
 function selftest() {
   var bad = [];
@@ -818,7 +841,7 @@ function update() {
   strictBtn.title = st.strictBad ? 'Leave strict privacy off, as seqnix does by default'
     : st.strict ? 'Stop strict privacy' : 'Start strict privacy';
   problemsBox.textContent = n ? (n === 1 ? '1 value needs fixing' : n + ' values need fixing') + ', see the red notes above.' : '';
-  outBox.textContent = st.target === 'json' ? snippetJson(st) : snippetNix(st);
+  outBox.textContent = st.target === 'json' ? snippetJson(st) : st.target === 'try' ? snippetTry(st) : snippetNix(st);
   copyBtn.disabled = n > 0;
   copyBtn.title = n ? 'Fix the values above first' : 'Copy the text above';
   drawLock();
@@ -834,6 +857,7 @@ var TARGETS = [
   ['nixos', 'NixOS module', 'For the whole computer: one system service checks, and each user is told what it found.'],
   ['json', 'Settings file', 'Without a module: the settings go into ~/.config/seqnix/config.json. The timer is yours to set up.']
 ];
+if (D.web) TARGETS.push(['try', 'Try it first', 'Nothing installed: one check with these settings, run from GitHub, then the report opens.']);
 var targetHelp = h('div.help.mut');
 var targetSeg = h('div.seg', {role: 'group', 'aria-label': 'Where seqnix runs'}, TARGETS.map(function (t) {
   return h('button', {type: 'button', id: 'target-' + t[0], title: t[2], onclick: function () { chooseTarget(t[0]); }}, t[1]);
@@ -848,22 +872,35 @@ function chooseTarget(t) {
   targetHelp.textContent = TARGETS.filter(function (x) { return x[0] === t; })[0][2];
   targetSeg.querySelectorAll('button').forEach(function (b) { b.ariaPressed = b.id === 'target-' + t ? 'true' : 'false'; });
   failureField.hidden = t !== 'nixos';
+  if (cleanBox) cleanBox.hidden = t !== 'try';
   if (outNote) {
-    outNote.textContent = t === 'json'
+    outNote.textContent = t === 'try'
+      ? 'Paste this into a terminal (bash or zsh). It builds seqnix with its tests (a minute or two), then checks this computer and opens the report. ' +
+        'The first check downloads about 250 MB and reads the nixpkgs tracker slowly on purpose: several minutes. It reads the tracker only ' + TRY_DAYS + ' days back, ' +
+        'an installation reads 90 and goes on from what this check fetched. It may show a desktop notification. Nothing else is installed or changed.'
+      : t === 'json'
       ? 'Save this as ~/.config/seqnix/config.json. The timer is not part of this file.'
       : 'Replace your whole services.seqnix block with this, then rebuild' + (t === 'nixos' ? ' (nixos-rebuild switch)' : ' (home-manager switch, or nixos-rebuild switch when home-manager is part of your system)') +
         '. Lines this page does not show, such as package or clipboard, stay as you have them. Nothing changes until you rebuild.';
   }
   update();
 }
-var outNote = null;
+var outNote = null, cleanBox = null;
 function outputSection() {
   outBox = h('pre.out', {id: 'out'});
   problemsBox = h('div.msg.all', {'aria-live': 'polite'});
   copyBtn = h('button.act', {type: 'button', id: 'copy',
-    onclick: function () { copyText(outBox.textContent, st.target === 'json' ? 'Copied. Now save it as ~/.config/seqnix/config.json' : 'Copied. Now paste it into your Nix configuration and rebuild'); }}, 'Copy');
+    onclick: function () { copyText(outBox.textContent, st.target === 'json' ? 'Copied. Now save it as ~/.config/seqnix/config.json'
+      : st.target === 'try' ? 'Copied. Now paste it into a terminal' : 'Copied. Now paste it into your Nix configuration and rebuild'); }}, 'Copy');
   outNote = h('p.mut');
-  return section('The result', null, outNote, outBox, h('div.row', null, problemsBox, h('span.grow'), copyBtn));
+  cleanBox = h('div', null,
+    h('p.mut', null, 'Not for you? This removes every file the try left, the settings file included. If seqnix is already installed with home-manager, these folders are its own: do not run it then. ' +
+      'The build itself stays in the Nix store until the next garbage collection (nix-collect-garbage).'),
+    h('pre.out', {id: 'out-clean'}, TRY_CLEAN),
+    h('div.row', null, h('span.grow'), h('button.act', {type: 'button', id: 'copy-clean',
+      onclick: function () { copyText(TRY_CLEAN, 'Copied. Paste it into a terminal to remove what the try left'); }}, 'Copy')));
+  cleanBox.hidden = true;
+  return section('The result', null, outNote, outBox, h('div.row', null, problemsBox, h('span.grow'), copyBtn), cleanBox);
 }
 
 var root = document.getElementById('app');

@@ -1,8 +1,12 @@
 <h1 align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="crates/seqnix/src/seqnix-mark-dark.svg"><img src="crates/seqnix/src/seqnix-mark-light.svg" alt="" width="64" align="absmiddle"></picture> Seqnix</h1>
 
-Seqnix reports a vulnerability only when it is a real threat to this NixOS machine: it is already being exploited (the CISA KEV catalogue) or likely to be soon (a high EPSS score, a forecast for the next 30 days), and the affected version is installed here. It also looks for compromised releases, a backdoor shipped inside the package itself. Everything else goes into the history and makes no noise.
+<p align="center">A vulnerability scanner for NixOS that stays quiet until something really needs your attention.</p>
 
-An ordinary scanner on a desktop NixOS finds hundreds of matches of the kind "this package name is in a vulnerability database". Almost none of them needs any action, so people stop reading such reports. Seqnix takes the same input data and notifies about a handful. For each finding it shows which programs use the affected version and whether an update of your channel fixes it. Critical and high findings arrive as desktop notifications, medium and low ones wait in the report and the history.
+Seqnix reports a vulnerability only when it is a real threat to your NixOS machine: it is already being exploited (the CISA KEV catalogue) or likely to be soon (a high EPSS score, a forecast for the next 30 days), and the affected version is installed on it. It also looks for compromised releases, a backdoor shipped inside the package itself. Everything else goes into the history and makes no noise.
+
+An ordinary scanner on a desktop NixOS finds hundreds of matches of the kind "this package name is in a vulnerability database". Taken seriously, they say you have to update around the clock or the machine is lost. Almost none of them needs any action, so people stop reading such reports. Seqnix takes the same input data and notifies about a handful. For each finding it shows which programs use the affected version and whether an update of your channel fixes it. Critical and high findings arrive as desktop notifications, medium and low ones wait in the report and the history.
+
+**What it needs and what it sees.** NixOS with flakes turned on (tested on 26.05), on `x86_64-linux` or `aarch64-linux`. It checks the packages of your NixOS system (the running, the booted and the next generation) and the running kernel, not user profiles, containers, Flatpak, AppImage or project dependencies such as Cargo and npm. It is free, needs no account or API key, and your package list never leaves the machine. An early alpha, written by an AI agent: see [Status](#status-an-early-alpha-written-by-an-ai-agent).
 
 ```mermaid
 block-beta
@@ -143,7 +147,7 @@ What it needs:
 - Flakes: the `nix-command` and `flakes` features turned on. A configuration without flakes is not supported.
 - For notifications, a desktop notification service. GNOME and KDE have one. On sway, Hyprland and other window managers, run one such as mako or dunst, or notifications do not appear.
 
-You can prepare the settings before installing, on the [settings page](https://ikskoder.github.io/seqnix/). It runs in your browser: your `flake.lock` is read there to list its nixpkgs inputs, and nothing you choose is sent anywhere. It gives the `services.seqnix` block to paste.
+You can prepare the settings before installing, on the [settings page](https://ikskoder.github.io/seqnix/). It runs in your browser: your `flake.lock` is read there to list its nixpkgs inputs, and nothing you choose is sent anywhere. It gives the `services.seqnix` block to paste. Its tab "Try it first" gives instead a command that checks this computer once with those settings, straight from GitHub, without installing anything, and the command that removes what the try left.
 
 For a one-off scan without installing anything, run `nix run github:ikskoder/seqnix -- check` (with flakes turned off: `nix --extra-experimental-features "nix-command flakes" run github:ikskoder/seqnix -- check`). It prints the status and the findings when it is done. The first run downloads about 250 MB (the NVD feeds), reads the tracker slowly on purpose (2.5 seconds between pages), and can take from several minutes to half an hour. It may say the check is incomplete: it fetches only part of the first data, and the next run goes on from there. It keeps its data in `~/.local/state/seqnix` and `~/.cache/seqnix`, and it may show a desktop notification. Delete both folders to remove every file it keeps (the build itself stays in the Nix store until the next garbage collection).
 

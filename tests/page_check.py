@@ -229,6 +229,68 @@ def page_snippets(b):
         print("%-34s %s" % ("page result " + target, "as kept in tests/snippets" if same else "differs"))
 
 
+def try_command(b):
+    """The website's command to try seqnix without installing it, run in the
+    shells it is written for with a stand-in nix: the settings file it writes
+    must be the page's own JSON (a hint with quotes, a dollar and a backslash
+    included), then one check and the report from the flake. Its cleanup
+    removes the two folders and the settings file, and nothing next to them."""
+    fill = """(function () {
+  function val(id, v) { var e = document.getElementById(id); e.value = v; e.dispatchEvent(new Event('input')); }
+  document.getElementById('add-channels').click();
+  var inputs = document.getElementById('add-channels').closest('.rows').querySelectorAll('.row2 input');
+  inputs[0].value = 'stable'; inputs[0].dispatchEvent(new Event('input'));
+  inputs[1].value = 'nixos-26.05'; inputs[1].dispatchEvent(new Event('input'));
+  val('hints-update', %s);
+  document.getElementById('target-json').click();
+  var json = document.getElementById('out').textContent;
+  document.getElementById('target-try').click();
+  return [json, document.getElementById('out').textContent, document.getElementById('out-clean').textContent,
+    document.getElementById('out-clean').closest('div').hidden, document.querySelector('.msg.all').textContent];
+})()"""
+    hint = "echo 'quoted' \"$HOME\" \\ done"
+    b.open("file://" + web, False)
+    want, cmd, clean, hidden, problems = b.eval(fill % json.dumps(hint))
+    probs = b.problems() + ([problems] if problems else []) + (["the cleanup is hidden on the try tab"] if hidden else [])
+    if json.loads(want).get("hints", {}).get("update") != hint:
+        probs.append("the hint with quotes did not reach the settings: %r" % want)
+    for shell in [s for s in ("bash", "zsh", "dash") if shutil.which(s)]:
+        home = os.path.join(WORK, "try-" + shell)
+        os.makedirs(home)
+        log = os.path.join(home, "nix.log")
+        # nix as a function of the shell, never a program found on PATH: a
+        # shell that sets PATH by itself (zsh reads /etc/zshenv whatever its
+        # options, and NixOS sets PATH there) would run the real nix, a
+        # whole check from GitHub.
+        stub = 'nix() { { printf "%%s\\n" "$*"; cat "$SEQNIX_CONFIG"; } >> %s; }\n' % shlex.quote(log)
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": home, "TMPDIR": home}
+        r = subprocess.run([shell, "-c", stub + cmd], env=env, capture_output=True, text=True, timeout=30)
+        try:
+            with open(log) as f:
+                lines = f.read().splitlines()
+        except OSError:
+            lines = []
+        calls = [l for l in lines if l.startswith("--extra-experimental-features")]
+        configs = [l for l in lines if l.startswith("{")]
+        if r.returncode != 0 or calls != [
+                "--extra-experimental-features nix-command flakes run github:ikskoder/seqnix -- check --backfill-days 10",
+                "--extra-experimental-features nix-command flakes run github:ikskoder/seqnix -- html --open"]:
+            probs.append("%s: the command ran %r (exit %s, %s)" % (shell, calls, r.returncode, r.stderr.strip()[:300]))
+        if len(configs) != 2 or any(json.loads(c) != json.loads(want) for c in configs):
+            probs.append("%s: the settings file is not the page's JSON: %r" % (shell, configs))
+        # The cleanup: both folders and the settings file, the neighbours stay.
+        for d in (".local/state/seqnix", ".cache/seqnix", ".local/state/other", ".cache/other"):
+            os.makedirs(os.path.join(home, d, "x"))
+        r = subprocess.run([shell, "-c", clean], env=env, capture_output=True, text=True, timeout=30)
+        left = [d for d in (".local/state/seqnix", ".cache/seqnix", "seqnix-try.json") if os.path.lexists(os.path.join(home, d))]
+        kept = [d for d in (".local/state/other", ".cache/other") if os.path.isdir(os.path.join(home, d, "x"))]
+        if r.returncode != 0 or left or len(kept) != 2:
+            probs.append("%s: the cleanup left %r and kept %r (exit %s)" % (shell, left, kept, r.returncode))
+    if probs:
+        failures.append("try command: " + "; ".join(probs))
+    print("%-34s %s" % ("try command", "errors" if probs else "runs, writes the page's JSON, cleans up"))
+
+
 def readme_snippets():
     """The nix blocks of README.md, each as a whole Nix file in
     tests/snippets/ (readme-N-<kind>.nix) for the flake check `snippets`,
@@ -603,6 +665,7 @@ def main():
             look(b, "report " + frag, url + frag, False, "!!document.querySelector('.acard')")
         lock_parity(b)
         page_snippets(b)
+        try_command(b)
         readme_snippets()
         # The settings page's self-test: every sample through the page's checks.
         path = pages[0][1]

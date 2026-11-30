@@ -1334,8 +1334,12 @@ fn run(
             // repeated, with its error, after the run.
             let mut drawn = false;
             let mut progress = |p: crate::records::Progress<'_>| match p {
+                // On a terminal the step's own line says it, and the bar
+                // takes its place: one line, not a line above the bar.
                 crate::records::Progress::Planned(n) if n >= LONG_RECORD_RUN => {
-                    rec.log(&format!("  {RECORDS_ROW}: asking for {n} records\u{2026}"))
+                    if !rec.step(RECORDS_ROW, &format!("asking for {n} records\u{2026}")) {
+                        rec.log(&format!("  {RECORDS_ROW}: asking for {n} records\u{2026}"));
+                    }
                 }
                 crate::records::Progress::Asked { asked, planned }
                     if planned >= LONG_RECORD_RUN =>
