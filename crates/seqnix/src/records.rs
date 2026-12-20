@@ -76,7 +76,8 @@ pub const AT_ONCE: usize = 10;
 /// with records, the run stops.
 const MAX_UNREADABLE_IN_A_ROW: usize = 3;
 /// The shape of the copy. A copy of another shape is dropped, not read.
-pub const FORMAT: i64 = 1;
+/// 2: entries for other systems only are left out (`other_systems_only`).
+pub const FORMAT: i64 = 2;
 /// Larger than any real record (the largest have a few hundred entries).
 pub const MAX_RECORD_BYTES: u64 = 8 << 20;
 /// More entries or items than this: the record is kept as unreadable.
@@ -152,7 +153,7 @@ pub fn is_cve_id(s: &str) -> bool {
         && num.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Does a tracker constraint list give a range: `*`, or a clause with an
+/// Does every product give a range: `*`, or a clause with an
 /// ordering operator. Single named versions and unreadable texts do not,
 /// and a list with an "affected" constraint the reader could not read (no
 /// text, `tracker.rs`) or a constraint of status "unknown" gives none
@@ -173,7 +174,8 @@ fn gives_range(ap: &Value) -> bool {
         })
     });
     !unreadable
-        && prods.iter().any(|p| {
+        && !prods.is_empty()
+        && prods.iter().all(|p| {
             let Some([_, Value::Array(cons), ..]) = p.as_array() else {
                 return false;
             };
@@ -259,10 +261,105 @@ fn repo_tail(url: &str) -> &str {
 
 /// One `affected[]` entry as kept: `[kind, names, default, readable,
 /// items]`, None for a distribution entry.
+/// An entry whose `platforms` name only systems that are not Linux
+/// (Windows, macOS, iOS, iPadOS, Android, ChromeOS...): it says nothing about
+/// this machine, neither "affected" nor "not affected" (kubectl's `cp` on
+/// Windows once read as affected here). A list with anything else in it
+/// ("Linux", "All platforms", a name not known) keeps the entry, as does a
+/// missing, empty or unreadable list: only a clear "elsewhere" drops it.
+fn other_systems_only(platforms: Option<&Value>) -> bool {
+    let Some(Value::Array(list)) = platforms else {
+        return false;
+    };
+    const OTHER: [&str; 13] = [
+        "macos",
+        "mac os",
+        "mac os x",
+        "osx",
+        "os x",
+        "ios",
+        "ipados",
+        "watchos",
+        "tvos",
+        "visionos",
+        "android",
+        "chromeos",
+        "chrome os",
+    ];
+    !list.is_empty()
+        && list.iter().all(|p| {
+            p.as_str().is_some_and(|p| {
+                let p = p.trim().to_lowercase();
+                // "Windows Subsystem for Linux", "Windows and Linux": Linux.
+                let linux = p.contains("linux") || p.contains("wsl");
+                !linux
+                    && (p == "windows" || p.starts_with("windows ") || OTHER.contains(&p.as_str()))
+            })
+        })
+}
+
+// Expand change points into adjacent intervals in the existing cache
+// format. Only plain numeric SemVer endpoints have unambiguous ordering
+// here. Reject the entire entry if a transition cannot be placed.
+fn split_changes(v: &Map, start: &str, status: &str, items: &mut Vec<Value>) -> Option<()> {
+    let points = v.get("changes")?.as_array()?;
+    if items.len().saturating_add(points.len()) >= MAX_ITEMS {
+        return None;
+    }
+    let plain = |s: &str| s.len() <= 60 && numeric(s) && s.split('.').count() == 3;
+    if start != "0" && !plain(start) {
+        return None;
+    }
+    let (upper, inclusive) = match (v.get("lessThan"), v.get("lessThanOrEqual")) {
+        (Some(u), None) => (u.as_str()?, false),
+        (None, Some(u)) => (u.as_str()?, true),
+        _ => return None,
+    };
+    if upper != "*" && !plain(upper) {
+        return None;
+    }
+    let mut changes = Vec::new();
+    for change in points {
+        let at = change.get("at")?.as_str()?;
+        let next = change.get("status")?.as_str()?;
+        if !plain(at) || !matches!(next, "affected" | "unaffected" | "unknown") {
+            return None;
+        }
+        changes.push((at, next));
+    }
+    changes.sort_by(|a, b| crate::version::vercmp(a.0, b.0));
+    let (mut lo, mut state) = (start, status);
+    for (at, next) in changes {
+        if !crate::version::vercmp(lo, at).is_lt() {
+            return None;
+        }
+        items.push(Value::from(vec![
+            state.into(),
+            lo.into(),
+            at.into(),
+            Value::Null,
+        ]));
+        (lo, state) = (at, next);
+    }
+    if upper != "*" && !crate::version::vercmp(lo, upper).is_lt() {
+        return None;
+    }
+    let (lt, le) = if inclusive {
+        (Value::Null, upper.into())
+    } else {
+        (upper.into(), Value::Null)
+    };
+    items.push(Value::from(vec![state.into(), lo.into(), lt, le]));
+    Some(())
+}
+
 fn reduce_entry(kind: &str, a: &Value) -> Option<Value> {
     let a = a.as_object()?;
     let vendor = fold(&field(a, "vendor", 120));
     if DISTRO_VENDORS.iter().any(|d| vendor.contains(d)) {
+        return None;
+    }
+    if other_systems_only(a.get("platforms")) {
         return None;
     }
     let mut names = BTreeSet::new();
@@ -323,7 +420,22 @@ fn reduce_entry(kind: &str, a: &Value) -> Option<Value> {
                         continue;
                     }
                 };
-                if !VERSION_TYPES.contains(&vtype.as_str()) || v.contains_key("changes") {
+                if items.len() >= MAX_ITEMS {
+                    readable = false;
+                    break;
+                }
+                if v.contains_key("changes") {
+                    if vtype != "semver"
+                        || ver
+                            .as_deref()
+                            .and_then(|lo| split_changes(v, lo, status, &mut items))
+                            .is_none()
+                    {
+                        readable = false;
+                    }
+                    continue;
+                }
+                if !VERSION_TYPES.contains(&vtype.as_str()) {
                     readable = false;
                 }
                 let opt = |x: Option<String>| x.map_or(Value::Null, Value::from);
@@ -425,7 +537,7 @@ fn trim0(v: &str) -> String {
     s.to_string()
 }
 
-/// `A.B.*`: a bound that covers one release series.
+/// `A.B.*`: the upper end of a release series.
 fn series_wildcard(b: &str) -> Option<(&str, &str)> {
     let stem = b.strip_suffix(".*")?;
     let (a, rest) = stem.split_once('.')?;
@@ -527,7 +639,10 @@ impl Item<'_> {
             (Some("*"), _) => Some(true),
             (Some(u), _) | (None, Some(u)) if series_wildcard(u).is_some() => {
                 let own = crate::version::series(v);
-                Some(own.is_some() && own == series_wildcard(u))
+                // The lower endpoint can be in an earlier series.
+                let (major, minor) = own?;
+                let upper = u.strip_suffix(".*")?;
+                Some(!crate::version::vercmp(&format!("{major}.{minor}"), upper).is_gt())
             }
             (Some(u), _) if plausible_version(u) => Some(
                 crate::version::vercmp(v, &if trim { trim0(u) } else { u.to_string() })
@@ -621,7 +736,7 @@ fn backport_list(affected: &[&Item]) -> bool {
 /// The answer of one entry for an installed version, by the CVE record
 /// format's rules: listed items first, then `defaultStatus`.
 fn entry_verdict(e: &Entry, version: &str) -> Verdict {
-    if !e.readable || !plausible_version(version) {
+    if !e.readable || !plausible_version(version) || crate::version::snapshot(version) {
         return Verdict::Unknown;
     }
     let v = version;
@@ -900,15 +1015,35 @@ fn refresh_after(id: &str, current_year: i64) -> i64 {
     days.saturating_add(spread).saturating_mul(DAY)
 }
 
+/// A kept record with an entry kept as unreadable (`reduce_entry`).
+fn has_unreadable_entry(r: &Value) -> bool {
+    r.get("entries")
+        .and_then(Value::as_array)
+        .is_some_and(|es| {
+            es.iter()
+                .any(|e| e.as_array().and_then(|a| a.get(3)) == Some(&Value::Bool(false)))
+        })
+}
+
 /// The copy as `sync` leaves it: the shape, whether it is still being
 /// rebuilt, the records the service failed on (asked for last next time)
 /// and the records.
-fn assemble(records: Map, rebuild: bool, retry: BTreeSet<String>) -> Map {
+fn assemble(
+    records: Map,
+    rebuild: bool,
+    retry: BTreeSet<String>,
+    requeue: BTreeSet<String>,
+) -> Map {
     let mut copy = Map::new();
     copy.insert("format".into(), FORMAT.into());
     if rebuild {
         copy.insert("rebuild".into(), true.into());
     }
+    // Always written: its presence says the one-time list was made.
+    copy.insert(
+        "requeue".into(),
+        Value::Array(requeue.into_iter().map(Value::from).collect()),
+    );
     if !retry.is_empty() {
         copy.insert(
             "retry".into(),
@@ -987,13 +1122,34 @@ pub fn sync(
             .max()
             .unwrap_or(i64::MIN)
     };
+    // Asked for again once, first among the due ones: the records kept
+    // with an entry that could not be read before this build read more
+    // (`changes` in numeric semver ranges). A list in the copy, made the
+    // first time a copy without one is synced, so a run that stops early
+    // leaves the rest for the next run. The shape of the copy is the same,
+    // so FORMAT stays: a new format would drop the good records too.
+    let requeue: BTreeSet<String> = match copy.get("requeue") {
+        Some(Value::Array(ids)) => ids
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
+        _ => records
+            .iter()
+            .filter(|(_, r)| has_unreadable_entry(r))
+            .map(|(id, _)| id.to_string())
+            .collect(),
+    };
     let mut due: Vec<(i64, &String)> = Vec::new();
     for id in wanted {
         if let Some(r) = records.get(id) {
             let at = last_asked(r);
-            if now.0.saturating_sub(at) >= refresh_after(id, crate::time::civil_year(now))
-                && !failed_before.contains(id)
-            {
+            if failed_before.contains(id) {
+                continue;
+            }
+            if requeue.contains(id) {
+                due.push((i64::MIN, id));
+            } else if now.0.saturating_sub(at) >= refresh_after(id, crate::time::civil_year(now)) {
                 due.push((at, id));
             }
         }
@@ -1026,6 +1182,18 @@ pub fn sync(
     // Rebuilt only against a whole tracker copy: against a partial one the
     // records it does not name yet are still missing.
     let still_rebuilding = |left: usize| rebuild && !(left == 0 && prune);
+    // What is left of the list once the first `asked` records were asked
+    // for. A record not wanted now stays on it while the copy keeps it (a
+    // partial tracker copy prunes nothing), so it is asked for once it is
+    // wanted again, only a record the copy dropped leaves it.
+    let requeue_after = |asked: usize, kept: &Map| -> BTreeSet<String> {
+        let asked_ids: BTreeSet<&str> = todo.iter().take(asked).map(|s| s.as_str()).collect();
+        requeue
+            .iter()
+            .filter(|id| kept.contains_key(id.as_str()) && !asked_ids.contains(id.as_str()))
+            .cloned()
+            .collect()
+    };
     // Answers fetched ahead by the batch fetcher, for the next records in
     // order. What is left here at a stop was never judged: those records
     // count as not asked for.
@@ -1038,6 +1206,7 @@ pub fn sync(
                 records.clone(),
                 still_rebuilding(left),
                 retry_after(done.asked, None),
+                requeue_after(done.asked, &records),
             );
             (fetch.progress)(Progress::Partial {
                 asked: done.asked,
@@ -1165,7 +1334,8 @@ pub fn sync(
         done.left = done.left.saturating_add(1);
     }
     let retry = retry_after(done.asked, failed_on);
-    *copy = assemble(records, still_rebuilding(done.left), retry);
+    let requeue = requeue_after(done.asked, &records);
+    *copy = assemble(records, still_rebuilding(done.left), retry, requeue);
     (done, error)
 }
 
@@ -1173,6 +1343,28 @@ pub fn sync(
 mod tests {
     use super::*;
     use crate::json;
+
+    #[test]
+    fn entries_for_other_systems_only_are_left_out() {
+        let p = |text: &str| json::parse(text.as_bytes()).ok();
+        let only = |text: &str| other_systems_only(p(text).as_ref());
+        assert!(only(r#"["Windows"]"#));
+        assert!(only(r#"["MacOS", "iOS", "Windows 11"]"#));
+        assert!(!only(r#"["Linux", "MacOS"]"#), "Linux is one of them");
+        assert!(!only(r#"["All platforms"]"#));
+        assert!(!only(r#"["Windows", "BSD"]"#), "a system not known");
+        assert!(!only(r#"["Windows Subsystem for Linux"]"#));
+        assert!(!only(r#"["Windows and Linux"]"#));
+        assert!(!only("[]") && !only(r#""Windows""#) && !other_systems_only(None));
+        let entry = |platforms: &str| {
+            p(&format!(
+                r#"{{"product":"kubernetes","platforms":{platforms},"defaultStatus":"unaffected",
+                "versions":[{{"status":"affected","version":"1.36.0","lessThanOrEqual":"1.36.4"}}]}}"#
+            ))
+        };
+        assert!(entry(r#"["Windows"]"#).is_some_and(|e| reduce_entry("cna", &e).is_none()));
+        assert!(entry(r#"["Linux"]"#).is_some_and(|e| reduce_entry("cna", &e).is_some()));
+    }
 
     #[test]
     fn old_records_are_asked_for_less_often() {
@@ -1195,7 +1387,7 @@ mod tests {
 
     fn rec(affected: &str) -> Map {
         let text = format!(
-            r#"{{"cveMetadata":{{"cveId":"CVE-2026-1","state":"PUBLISHED","dateUpdated":"2026-11-06T00:00:00Z"}},"containers":{{"cna":{{"affected":{affected}}}}}}}"#
+            r#"{{"cveMetadata":{{"cveId":"CVE-2026-1","state":"PUBLISHED","dateUpdated":"2026-11-07T00:00:00Z"}},"containers":{{"cna":{{"affected":{affected}}}}}}}"#
         );
         let v = json::parse(text.as_bytes()).unwrap_or(Value::Null);
         reduce(&v, "CVE-2026-1", "2026-11-15T00:00:00Z").unwrap_or_default()
@@ -1304,7 +1496,31 @@ mod tests {
     }
 
     #[test]
+    fn changes_in_numeric_semver_ranges() {
+        let r = rec(
+            r#"[{"product":"foo","defaultStatus":"unaffected","versions":[
+            {"version":"1.0.0","lessThan":"2.0.0","versionType":"semver","status":"affected",
+             "changes":[{"at":"1.10.0","status":"affected"},{"at":"1.3.0","status":"unaffected"}]}]}]"#,
+        );
+        assert_eq!(j(&r, "1.2.0", "foo"), Some((Verdict::Affected, false)));
+        assert_eq!(j(&r, "1.3.0", "foo"), Some((Verdict::Unaffected, true)));
+        assert_eq!(j(&r, "1.10.0", "foo"), Some((Verdict::Affected, false)));
+        assert_eq!(j(&r, "2.0.0", "foo"), Some((Verdict::Unaffected, true)));
+        let bad = rec(r#"[{"product":"foo","defaultStatus":"affected","versions":[
+            {"version":"1.0.0","lessThan":"2.0.0","versionType":"semver","status":"affected",
+             "changes":[{"at":"1.3.0","status":"unaffected"},{"at":"1.3.0","status":"affected"}]}]}]"#);
+        assert_eq!(j(&bad, "1.4.0", "foo"), Some((Verdict::Unknown, false)));
+    }
+
+    #[test]
     fn fixed_from_and_series() {
+        let cross = rec(
+            r#"[{"vendor":"x","product":"foo","defaultStatus":"affected","versions":[{"version":"1.0.0","status":"unaffected","versionType":"semver","lessThan":"1.4.*"}]}]"#,
+        );
+        assert_eq!(j(&cross, "0.9.0", "foo"), Some((Verdict::Affected, false)));
+        assert_eq!(j(&cross, "1.2.0", "foo"), Some((Verdict::Unaffected, true)));
+        assert_eq!(j(&cross, "1.4.8", "foo"), Some((Verdict::Unaffected, true)));
+        assert_eq!(j(&cross, "1.5.0", "foo"), Some((Verdict::Affected, false)));
         // Jenkins style: affected by default, fixed from a version, and in
         // one older series from another.
         let r = rec(

@@ -231,29 +231,44 @@ pub fn split_name(fullname: &str) -> (String, Option<String>) {
     (full.to_string(), None)
 }
 
-/// vulnix's `Derive(envVars=...)`: Ok(None) for a derivation that is not a
-/// package (vulnix's `SkipDrv`), an error where vulnix itself fails.
+/// Read ordinary and structured derivations. Ok(None) for non-packages.
 pub fn package(env: &[(String, String)]) -> Result<Option<Package>, Error> {
+    read_package(env, true)
+}
+
+/// The original treatment of structured attributes for comparison tests.
+pub fn package_as_vulnix(env: &[(String, String)]) -> Result<Option<Package>, Error> {
+    read_package(env, false)
+}
+
+fn read_package(
+    env: &[(String, String)],
+    structured_attrs: bool,
+) -> Result<Option<Package>, Error> {
     let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
-    let name = match get("name") {
-        Some(n) if !n.is_empty() => n.to_string(),
-        _ => {
-            // Structured attributes: the name is in the JSON.
-            let text = get("__json").ok_or_else(bad)?;
-            let v = json::parse(text.as_bytes()).map_err(|_| bad())?;
-            match v.get("name") {
-                Some(Value::String(s)) => s.clone(),
-                _ => return Err(bad()),
-            }
-        }
+    let structured = get("__json")
+        .filter(|_| structured_attrs || get("name").is_none_or(str::is_empty))
+        .map(|s| json::parse(s.as_bytes()).map_err(|_| bad()))
+        .transpose()?;
+    let attr = |k: &str| {
+        structured
+            .as_ref()
+            .filter(|_| structured_attrs || k == "name")?
+            .get(k)
     };
+    let text = |k: &str| {
+        get(k)
+            .filter(|s| !s.is_empty())
+            .or_else(|| attr(k)?.as_str())
+    };
+    let name = text("name").ok_or_else(bad)?.to_string();
     if IGNORE_EXT.iter().any(|e| name.ends_with(e)) {
         return Ok(None);
     }
     let (pname, version) = split_name(&name);
     let version = match version {
         Some(v) => v,
-        None => get("version").unwrap_or_default().to_string(),
+        None => text("version").unwrap_or_default().to_string(),
     };
     if version.is_empty() {
         return Ok(None);
@@ -262,7 +277,15 @@ pub fn package(env: &[(String, String)]) -> Result<Option<Package>, Error> {
         name,
         pname,
         version,
-        patches: get("patches").unwrap_or_default().to_string(),
+        patches: text("patches").map(str::to_string).unwrap_or_else(|| {
+            attr("patches")
+                .and_then(Value::as_array)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" ")
+        }),
     }))
 }
 
@@ -346,6 +369,13 @@ mod tests {
             .ok()
             .and_then(|e| package(&e).ok().flatten());
         assert_eq!(p.map(|p| p.pname), Some("y".into()));
+        let env = [("__json".into(), r#"{"name":"foo","version":"1.2","patches":["/nix/store/x-CVE-2026-0001.patch","other"]}"#.into())];
+        let p = package(&env).ok().flatten();
+        assert_eq!(p.as_ref().map(|p| p.version.as_str()), Some("1.2"));
+        assert_eq!(
+            p.map(|p| patched_cves(&p.patches)),
+            Some(vec!["CVE-2026-0001".to_string()])
+        );
         let skip = br#"Derive([],[],[],"","",[],[("name","src.tar.gz")])"#;
         assert_eq!(parse_env(skip).ok().map(|e| package(&e)), Some(Ok(None)));
         assert!(patched_cves("CVE-20245-1 cve-2024-").is_empty());

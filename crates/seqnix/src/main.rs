@@ -14,7 +14,7 @@ use seqnix::findings::notify_send;
 use seqnix::json::Value;
 use seqnix::namematch::{SCAN_MINUTES, Scan, default_nix_store, get_feed, run_scan};
 use seqnix::report::{ReportError, html, write_report};
-use seqnix::state::{cpath, load_json, spath};
+use seqnix::state::cpath;
 use seqnix::time::{Timestamp, parse_iso};
 use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
@@ -163,8 +163,8 @@ fn run_check(ns: &Namespace, started: std::time::Instant) -> ExitCode {
     let config = || read_config(config_path().as_deref());
     let mut notify = notify_send(no_notify || set("SEQNIX_NO_NOTIFY"));
     let mut name_match = |resolved: &std::collections::BTreeMap<String, String>,
+                          kev: &Value,
                           progress: &mut dyn FnMut(&str)| {
-        let kev = load_json(&spath("kev.json"), Value::Null).unwrap_or(Value::Null);
         let fixtures = set("SEQNIX_TEST_FIXTURES");
         let mut pause = |d: std::time::Duration| {
             if !fixtures {
@@ -182,7 +182,7 @@ fn run_check(ns: &Namespace, started: std::time::Instant) -> ExitCode {
             until,
             now: clock(),
             cache: cpath("nvd"),
-            kev: &kev,
+            kev,
             get: &mut get,
             plain_json: fixtures,
             nix_store: default_nix_store(),

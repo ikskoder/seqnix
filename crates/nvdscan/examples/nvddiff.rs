@@ -1,11 +1,14 @@
 // Port check of nvdscan against vulnix: one case per line as
 // tests/port/nvd_gen.py writes them, prints the answer the way the
-// generator prints vulnix's ("OK <json>", "SKIP" or "FAIL").
+// generator prints vulnix's ("OK <json>", "SKIP" or "FAIL"). A scan is
+// compared as vulnix scans (every node wherever it applies); what the
+// places of the nodes leave out of it is written to stderr, one
+// "place: <name> <CVE>" line each, to be read against the records.
 use nvdscan::Error;
-use nvdscan::drv::{Package, package, parse_env, patched_cves, split_name};
+use nvdscan::drv::{Package, package_as_vulnix as package, parse_env, patched_cves, split_name};
 use nvdscan::feed::{InMemory, read_feed};
 use nvdscan::json::{Style, Value, dump, parse};
-use nvdscan::nvd::{Cve, Db, Reduced, Replace, Spec, reduce, scan};
+use nvdscan::nvd::{Cve, Db, Reduced, Replace, Spec, reduce, scan, scan_as_vulnix};
 use nvdscan::version::compare;
 use std::cmp::Ordering;
 use std::io::{BufRead, Write};
@@ -162,7 +165,18 @@ fn run(case: &Value) -> String {
                         pkgs.push(p);
                     }
                 }
-                let hits = scan(&db, &pkgs)?;
+                let hits = scan_as_vulnix(&db, &pkgs)?;
+                let kept: Vec<(String, String)> = scan(&db, &pkgs)?
+                    .into_iter()
+                    .flat_map(|h| h.cves.into_iter().map(move |c| (h.name.clone(), c)))
+                    .collect();
+                for h in &hits {
+                    for c in &h.cves {
+                        if !kept.contains(&(h.name.clone(), c.clone())) {
+                            eprintln!("place: {} {c}", h.name);
+                        }
+                    }
+                }
                 Ok(Value::Array(
                     hits.into_iter()
                         .map(|h| {

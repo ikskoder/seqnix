@@ -19,10 +19,10 @@
 use crate::SourceError;
 use crate::display::{
     BLIND_SPOTS, CveRisk, LABEL_HELP, LEVELS_NOTE, Older, ReleaseRows, View, action, card_lines,
-    clean_block, confidence_of, cve_risks, export_header, finding_links, installed_rows,
-    installed_since, is_family, label_help, latest_rows, level_help, level_label, load_all,
-    note_lines, pkg_cell, py_str, random_tag, release_views, sorted_findings, summary_bits,
-    type_text, used_by_per_version,
+    clean_block, confidence_of, cve_risks, export_header, finding_links, finding_type_text,
+    fix_in_settings, installed_rows, installed_since, is_family, label_help, latest_rows,
+    level_help, level_label, load_all, note_lines, pkg_cell, py_str, random_tag, release_views,
+    sorted_findings, summary_bits, used_by_per_version,
 };
 use crate::findings::{
     CLOSED_BY_RECORD, CLOSED_GONE, CLOSED_STILL_INSTALLED, CLOSED_SWITCHED_OFF, FOUND_AGAIN,
@@ -245,18 +245,6 @@ fn history_rows(v: &View, f: &Map) -> Result<Vec<Value>, SourceError> {
     Ok(rows)
 }
 
-/// Whether a status row failed for a reason the settings fix: the settings
-/// themselves, or an error that says so in the tool's own words ("set
-/// channels in the settings", "classifier.key_file in the settings").
-fn fix_in_settings(name: &str, row: &Map) -> bool {
-    !row.get("ok").is_some_and(Value::truthy)
-        && (name == "settings"
-            || row
-                .get("error")
-                .and_then(Value::as_str)
-                .is_some_and(|e| e.contains("in the settings")))
-}
-
 /// Whether any row of this status is one [`fix_in_settings`] names.
 fn settings_to_fix(status: Option<&Map>) -> bool {
     status
@@ -277,6 +265,7 @@ pub fn build_report(
     store: &Map,
     ignores: &Map,
     settings_page: bool,
+    levels_shown: &[&str],
 ) -> Result<String, SourceError> {
     let empty = Map::new();
     let st = status.unwrap_or(&empty);
@@ -361,6 +350,15 @@ pub fn build_report(
                 other => other,
             };
             m.insert("users".into(), users);
+            let services = match r.services {
+                Value::Array(a) => list(
+                    a.iter()
+                        .map(|x| s(clean(x.as_str().unwrap_or_default(), 200)))
+                        .collect(),
+                ),
+                other => other,
+            };
+            m.insert("services".into(), services);
             versions.push(Value::Object(m));
         }
         let mut latest = Vec::new();
@@ -403,10 +401,11 @@ pub fn build_report(
             );
         }
         let ftype = f.get("type").and_then(Value::as_str).ok_or_else(damaged)?;
+        let type_words = finding_type_text(f)?;
         let first = cves
             .first()
             .cloned()
-            .unwrap_or_else(|| type_text(ftype).unwrap_or_default().to_string());
+            .unwrap_or_else(|| type_words.unwrap_or_default().to_string());
         let cve = if cves.len() > 1 {
             format!("{first} +{}", cves.len().saturating_sub(1))
         } else {
@@ -444,7 +443,19 @@ pub fn build_report(
         m.insert("state".into(), s(state));
         m.insert("since".into(), s(v.local_day(f.get("first_seen"))));
         m.insert("pkg".into(), s(pkg_cell(f)?));
-        m.insert("family".into(), Value::Bool(is_family(f)?));
+        let family = is_family(f)?;
+        m.insert("family".into(), Value::Bool(family));
+        // The engine a family finding is about: its row names the engine,
+        // never the one program here that carries it (ferdium was once shown
+        // as the package of a Chromium entry). Our own label (`FAMILIES`).
+        m.insert(
+            "family_name".into(),
+            s(if family {
+                clean_value(f.get("family"), 80)
+            } else {
+                String::new()
+            }),
+        );
         m.insert("cve".into(), s(cve));
         m.insert(
             "tags".into(),
@@ -461,7 +472,7 @@ pub fn build_report(
             ),
         );
         m.insert("title".into(), s(title));
-        m.insert("type".into(), s(type_text(ftype).unwrap_or(ftype)));
+        m.insert("type".into(), s(type_words.unwrap_or(ftype)));
         let (conf, conf_text) = confidence_of(f)?;
         m.insert(
             "confidence".into(),
@@ -555,6 +566,11 @@ pub fn build_report(
                 "fix_in_settings".into(),
                 Value::Bool(fix_in_settings(name, row)),
             );
+            // Whether a check without it is no full check.
+            m.insert(
+                "needed".into(),
+                Value::Bool(crate::check::CRITICAL_SOURCES.contains(&name) || name == "settings"),
+            );
             sources.push(Value::Object(m));
         }
     }
@@ -628,6 +644,11 @@ pub fn build_report(
     data.insert("notes".into(), list(notes));
     data.insert("blind".into(), s(BLIND_SPOTS));
     data.insert("level_words".into(), Value::Object(words));
+    // The levels the page opens with (`report_levels`).
+    data.insert(
+        "levels_shown".into(),
+        list(levels_shown.iter().copied().map(s).collect()),
+    );
     // The one threshold the page colours by, from the rule itself.
     data.insert(
         "epss_threshold".into(),
@@ -695,12 +716,19 @@ pub fn write_report(now: Timestamp, zone: &Zone) -> Result<PathBuf, ReportError>
         && crate::settings::build_settings_page(&v)
             .ok()
             .is_some_and(|page| write_page(SETTINGS_PAGE, &page).is_ok());
+    // Settings that cannot be read open the page as before: their problem
+    // is a status row of its own.
+    let levels = crate::config::load_config().map_or_else(
+        |_| crate::config::REPORT_LEVELS.to_vec(),
+        |c| c.report_levels.clone(),
+    );
     let html = build_report(
         &v,
         st.status.as_ref(),
         &st.store,
         &st.ignores,
         settings_page,
+        &levels,
     )
     .map_err(ReportError::State)?;
     write_page("report.html", &html).map_err(ReportError::Write)
@@ -809,7 +837,7 @@ mod tests {
         for label in [
             "malicious code",
             "possible malicious code",
-            "exploited since 2026-10-27",
+            "exploited since 2026-10-25",
             "EPSS 31%",
             "fixed after a reboot",
             "fixed in the built generation, a reboot is needed",

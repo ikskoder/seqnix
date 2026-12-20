@@ -15,8 +15,10 @@ services.seqnix = {
   hints = {
     update = "nix flake update && nixos-rebuild switch";
   };
+  trackerReconcileDays = 7;
   nvd = false;
   strictPrivacy = true;
+  reportLevels = [ "critical" "high" ];
   updateDelayDays = 3;
   classifier = {
     provider = "gemini";

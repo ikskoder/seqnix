@@ -29,12 +29,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 data,
                 url: url.into(),
                 last_modified: String::new(),
+                date: None,
             },
             Err(_) => Resp {
                 status: 404,
                 data: Vec::new(),
                 url: url.into(),
                 last_modified: String::new(),
+                date: None,
             },
         })
     };

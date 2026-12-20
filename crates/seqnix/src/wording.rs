@@ -3,7 +3,11 @@
 //! could ...", which is in every other record.
 //!
 //! Two local patterns, both measured with the first version on real data.
-//! The narrow one (`MAL_RE`) is the verdict when no classifier is set up.
+//! A hit of the narrow one (`MAL_RE`) alone is never a yes: without a
+//! classifier (or without its answer about this very text) it is "not
+//! confirmed", high at most (the owner's rule: on the
+//! calibration set it found 5 of 11 real compromised releases and fires on
+//! ordinary sentences such as "allows an attacker to install a backdoor").
 //! The wide one (`WIDE_RE`) is one word wide and only picks the texts a
 //! classifier is asked about. Both are case-insensitive searches for plain
 //! phrases, done here as a search on the text folded to ASCII lower case
@@ -19,8 +23,11 @@ use std::sync::OnceLock;
 /// 18 CVEs, 11 of them real compromised releases, labelled independently and
 /// scored by Gemini Decision 1: ordinary texts 0.26 at most, ten real ones
 /// 0.96 and up, one borderline at 0.69 (a vendor installer that "contains a
-/// malicious binary"). The other providers were not measured. A new question
-/// or bound needs that run again.
+/// malicious binary"). Gemini Decision 2 on the same kind of set (487 texts
+/// of the 90 days to 2026-12-20, 12 real ones): ordinary texts 0.018 at
+/// most, real ones 0.92 and up, the borderline one included. The other
+/// providers were not measured. A new question, bound or model needs that
+/// run again (`just calibrate`, `tests/port/calibrate.py`).
 pub const WORDING_NO_BELOW: f64 = 0.4;
 
 /// A character as Python's case-insensitive matching compares it with an
@@ -177,21 +184,23 @@ pub enum WordingVerdict {
 
 /// Does this record say the release itself was compromised.
 pub fn wording_verdict(sug: &Map, w: &Wording) -> Result<WordingVerdict, SourceError> {
-    let yes_no = |b: bool| {
-        if b {
-            WordingVerdict::Yes
+    // The narrow pattern alone confirms nothing.
+    let unconfirmed = |hit: bool| {
+        if hit {
+            WordingVerdict::Unconfirmed
         } else {
             WordingVerdict::No
         }
     };
     if !sug.contains_key("desc") {
-        // Stored before the text was kept: only the old answer exists.
-        return Ok(yes_no(sug.get("mal").is_some_and(Value::truthy)));
+        // Stored before the text was kept: only the old answer exists, and
+        // no classifier can be asked about a text that is not there.
+        return Ok(unconfirmed(sug.get("mal").is_some_and(Value::truthy)));
     }
     let text = wording_text(sug)?;
     let narrow = mal_hit(&text);
     if !w.on {
-        return Ok(yes_no(narrow));
+        return Ok(unconfirmed(narrow));
     }
     let a = if wide_hit(&text) {
         w.answers.get(&wording_digest(&text))
@@ -212,11 +221,7 @@ pub fn wording_verdict(sug: &Map, w: &Wording) -> Result<WordingVerdict, SourceE
     // Not asked yet, refused, or the asking failed. The narrow pattern's
     // hit is then "not confirmed". A text only the wide filter picked stays
     // as it was before the classifier existed.
-    Ok(if narrow {
-        WordingVerdict::Unconfirmed
-    } else {
-        WordingVerdict::No
-    })
+    Ok(unconfirmed(narrow))
 }
 
 #[cfg(test)]

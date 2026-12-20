@@ -88,6 +88,8 @@ pub struct Resp {
     /// The server's `Last-Modified` of a 2xx answer, only when it reads as
     /// an HTTP date (letters, digits, space, `:` and `,`), else empty.
     pub last_modified: String,
+    /// The server clock from the Date header.
+    pub date: Option<crate::time::Timestamp>,
 }
 
 /// Only the characters of an HTTP date: what is sent back as
@@ -107,16 +109,19 @@ pub(crate) struct Report {
     pub location: String,
     /// The `Last-Modified` header, when the write-out asked for it.
     pub last_modified: String,
+    /// The server clock from the Date header.
+    pub date: Option<crate::time::Timestamp>,
 }
 
 /// The write-out `%{exitcode}\n%{http_code}\n%{redirect_url}\n`, with
-/// `%header{last-modified}\n` after it for a download, the only thing on
+/// `%header{last-modified}\n%header{date}\n` after it for a download, the only thing on
 /// curl's error output with `-s` and without `-S`. Any other shape is a curl
 /// that does not behave as this tool expects.
 pub(crate) fn parse_report(stderr: &[u8]) -> Option<Report> {
     let text = std::str::from_utf8(stderr).ok()?;
     let mut lines = text.strip_suffix('\n')?.split('\n');
-    let (Some(exit), Some(status), Some(location), modified, None) = (
+    let (Some(exit), Some(status), Some(location), modified, date, None) = (
+        lines.next(),
         lines.next(),
         lines.next(),
         lines.next(),
@@ -129,6 +134,7 @@ pub(crate) fn parse_report(stderr: &[u8]) -> Option<Report> {
         exit: exit.parse().ok()?,
         status: status.parse().ok()?,
         location: location.to_string(),
+        date: date.and_then(|d| crate::time::parse_http_date(d.trim_end_matches('\r'))),
         last_modified: modified
             .map(|m| m.trim_end_matches('\r'))
             .filter(|m| is_http_date_text(m))
@@ -227,14 +233,14 @@ pub fn get_json(
     if r.status != 200 {
         return Ok((r.status, None));
     }
-    json::parse_lossy(&r.data)
-        .map(|v| (200, Some(v)))
-        .map_err(|e| match e.kind {
-            json::ErrorKind::TooMany => {
-                SourceError("the answer is larger than this tool reads".into())
-            }
-            _ => SourceError(format!("the response is not valid JSON: {}", e.kind_text())),
-        })
+    json_body(&r.data).map(|v| (200, Some(v)))
+}
+
+pub(crate) fn json_body(data: &[u8]) -> Result<Value, SourceError> {
+    json::parse_lossy(data).map_err(|e| match e.kind {
+        json::ErrorKind::TooMany => SourceError("the answer is larger than this tool reads".into()),
+        _ => SourceError(format!("the response is not valid JSON: {}", e.kind_text())),
+    })
 }
 
 /// The download itself, with the curl and the environment to use.
@@ -307,7 +313,7 @@ fn get_with(
         }
         args.extend([
             "--write-out",
-            "%{stderr}%{exitcode}\n%{http_code}\n%{redirect_url}\n%header{last-modified}\n",
+            "%{stderr}%{exitcode}\n%{http_code}\n%{redirect_url}\n%header{last-modified}\n%header{date}\n",
         ]);
         if compressed {
             args.push("--compressed");
@@ -365,6 +371,7 @@ fn get_with(
                 data: Vec::new(),
                 url: url.to_string(),
                 last_modified: String::new(),
+                date: None,
             });
         }
         return Ok(Resp {
@@ -372,9 +379,101 @@ fn get_with(
             data: if body { out.stdout } else { Vec::new() },
             url: current,
             last_modified: report.last_modified,
+            date: report.date,
         });
     }
     Err(SourceError("too many redirects".into()))
+}
+
+/// One newest-first list. Apply the filter before pagination, just as the
+/// tracker does. A recorded event can be newer than the issue's updated_at.
+fn tracker_fixture(dir: &Path, url: &str) -> Result<Resp, SourceError> {
+    let query = url.split_once('?').map_or("", |(_, q)| q);
+    let param = |key: &str| {
+        query
+            .split('&')
+            .filter_map(|s| s.split_once('='))
+            .find_map(|(k, v)| (k == key).then_some(v))
+    };
+    let status = |status| {
+        Ok(Resp {
+            status,
+            url: url.into(),
+            ..Resp::default()
+        })
+    };
+    let Some(page) = param("page")
+        .unwrap_or("1")
+        .parse::<usize>()
+        .ok()
+        .filter(|p| *p > 0)
+    else {
+        return status(400);
+    };
+    let Some(size @ 1..=100) = param("page_size").unwrap_or("10").parse::<usize>().ok() else {
+        return status(400);
+    };
+    let since = match param("changed_since") {
+        None => None,
+        Some(s) => {
+            let s = s.replace("%3A", ":").replace("%2B", "+");
+            if !s
+                .get(11..)
+                .is_some_and(|clock| clock.contains(['Z', '+', '-']))
+            {
+                return status(400);
+            }
+            let Some(t) = crate::time::parse_iso(&s) else {
+                return status(400);
+            };
+            Some(t)
+        }
+    };
+    if let Some(code) = std::fs::read_to_string(dir.join(format!("tracker-p{page}.status")))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+    {
+        return status(code);
+    }
+    let raw = std::fs::read(dir.join("tracker.json"))
+        .map_err(|_| SourceError("missing tracker fixture".into()))?;
+    let Ok(Value::Array(mut list)) = json::parse(&raw) else {
+        return Err(SourceError("invalid tracker fixture".into()));
+    };
+    if let Some(since) = since {
+        list.retain(|it| {
+            ["created_at", "updated_at", "event_at"].iter().any(|k| {
+                it.get(k)
+                    .and_then(Value::as_str)
+                    .and_then(crate::time::parse_iso)
+                    .is_some_and(|at| at >= since)
+            })
+        });
+    }
+    let start = page.saturating_sub(1).saturating_mul(size);
+    if page > 1 && start >= list.len() {
+        return status(404);
+    }
+    let mut data = json::Map::new();
+    data.insert(
+        "count".into(),
+        i64::try_from(list.len()).unwrap_or(i64::MAX).into(),
+    );
+    data.insert(
+        "results".into(),
+        Value::Array(list.into_iter().skip(start).take(size).collect()),
+    );
+    let date = std::fs::read_to_string(dir.join(format!("tracker-p{page}.date")))
+        .or_else(|_| std::fs::read_to_string(dir.join("tracker.date")))
+        .ok()
+        .and_then(|s| crate::time::parse_http_date(s.trim()));
+    Ok(Resp {
+        status: 200,
+        data: json::dump(&Value::Object(data), json::COMPACT).into_bytes(),
+        date,
+        url: url.into(),
+        ..Resp::default()
+    })
 }
 
 /// Test hook: with `SEQNIX_TEST_FIXTURES` every source is served from that
@@ -405,15 +504,11 @@ fn fixture(url: &str, since: Option<&str>) -> Result<Resp, SourceError> {
         }
         dir.join(format!("{name}.304")).exists()
     };
-    let page = ["?page=", "&page="].iter().find_map(|p| {
-        let (_, rest) = url.split_once(p)?;
-        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-        (!digits.is_empty()).then_some(digits)
-    });
+    if url.contains("tracker.security") {
+        return tracker_fixture(&dir, url);
+    }
     let mut final_url = url.to_string();
-    let name = if url.contains("tracker.security") {
-        format!("tracker-p{}.json", page.as_deref().unwrap_or("1"))
-    } else if url.contains("cisa.gov") {
+    let name = if url.contains("cisa.gov") {
         "kev.json".into()
     } else if url.contains("epss") {
         // A test moves the scores to a dated file by writing its name.
@@ -509,7 +604,7 @@ fn fixture(url: &str, since: Option<&str>) -> Result<Resp, SourceError> {
     }
     let path = dir.join(&name);
     if !path.exists() {
-        if ["tracker-", "kernel-", "pkg-", "nvd-", "cve-", "releases-"]
+        if ["kernel-", "pkg-", "nvd-", "cve-", "releases-"]
             .iter()
             .any(|p| name.starts_with(p))
         {
@@ -536,12 +631,23 @@ fn fixture(url: &str, since: Option<&str>) -> Result<Resp, SourceError> {
         data,
         url: final_url,
         last_modified,
+        date: None,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tracker_requires_a_zone() {
+        let url = "https://tracker.security.nixos.org/api/v1/issues?changed_since=2026-12-13T12%3A30%3A00";
+        assert_eq!(
+            tracker_fixture(Path::new("."), url).map(|r| r.status),
+            Ok(400)
+        );
+        assert!(url_allowed(&format!("{url}Z")));
+    }
 
     #[test]
     fn addresses() {
@@ -587,6 +693,7 @@ mod tests {
                 status: 302,
                 location: "https://releases.nixos.org/x".into(),
                 last_modified: String::new(),
+                date: None,
             })
         );
         assert_eq!(
@@ -596,6 +703,7 @@ mod tests {
                 status: 0,
                 location: String::new(),
                 last_modified: String::new(),
+                date: None,
             })
         );
         assert_eq!(
@@ -607,7 +715,11 @@ mod tests {
             Some(String::new()),
             "only the characters of a date are kept"
         );
-        assert_eq!(parse_report(b"0\n200\n\nx\ny\n"), None);
+        assert_eq!(
+            parse_report(b"0\n200\n\n\nSun, 15 Dec 2126 15:10:00 GMT\n").and_then(|r| r.date),
+            crate::time::parse_iso("2126-12-15T15:10:00Z")
+        );
+        assert_eq!(parse_report(b"0\n200\n\nx\ny\nz\n"), None);
         assert_eq!(parse_report(b"curl: (6) bad\n6\n000\n\n"), None);
         assert_eq!(parse_report(b"0\n200\n"), None);
         assert_eq!(parse_report(b""), None);
@@ -686,6 +798,7 @@ esac"#,
                 data: b"data".to_vec(),
                 url: "https://releases.nixos.org/b".into(),
                 last_modified: String::new(),
+                date: None,
             })
         );
         assert_eq!(

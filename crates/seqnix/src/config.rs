@@ -140,6 +140,8 @@ pub struct Config {
     /// Ask the CVE Program for the records whose versions the tracker does
     /// not give (records.rs). On unless switched off.
     pub cve_records: bool,
+    /// Days between full walks of the tracker window.
+    pub tracker_reconcile_days: i64,
     /// The NVD: the name-match scan and its version ranges (namematch.rs,
     /// matching::nvd_raise). On unless switched off: without it exploited
     /// vulnerabilities the tracker never tied to a package are missed.
@@ -160,6 +162,10 @@ pub struct Config {
     /// for the channels and the update wait anyway (`pins::sync_pins`).
     /// Off unless switched on.
     pub strict_privacy: bool,
+    /// The level ids the HTML report shows when it opens; the reader turns
+    /// the others on with the level buttons. Only how the page opens: no
+    /// finding, notification or export depends on it.
+    pub report_levels: Vec<&'static str>,
     /// Findings the machine's owner accepted, for every user: finding key,
     /// the level id it was accepted at, the reason. Each holds until the
     /// finding's level rises, as a user's own ignore does.
@@ -198,6 +204,12 @@ pub const EPSS_THRESHOLDS: std::ops::RangeInclusive<f64> = 0.001..=0.5;
 /// is not taken for 10%.
 pub const EPSS_PERCENT: std::ops::RangeInclusive<f64> = 0.1..=50.0;
 
+/// The levels the report shows when the settings do not choose.
+pub const REPORT_LEVELS: [&str; 3] = ["critical", "high", "watch"];
+
+const REPORT_LEVELS_TEXT: &str =
+    "report_levels: a list of one or more of critical, high, medium and low";
+
 impl Default for Config {
     fn default() -> Self {
         Config {
@@ -218,10 +230,12 @@ impl Default for Config {
                 max_per_run: 200,
             },
             cve_records: true,
+            tracker_reconcile_days: crate::tracker::RECONCILE_DAYS,
             nvd: true,
             update_delay_days: None,
             epss_threshold: crate::matching::EPSS_THRESHOLD,
             strict_privacy: false,
+            report_levels: REPORT_LEVELS.to_vec(),
             ignore: Vec::new(),
         }
     }
@@ -436,10 +450,12 @@ pub fn read_config(path: Option<&Path>) -> Result<Config, SourceError> {
                 | "hints"
                 | "classifier"
                 | "cve_records"
+                | "tracker_reconcile_days"
                 | "nvd"
                 | "epss_threshold_percent"
                 | "update_delay_days"
                 | "strict_privacy"
+                | "report_levels"
                 | "ignore"
         ) {
             if key == "epss_threshold" {
@@ -591,6 +607,22 @@ pub fn read_config(path: Option<&Path>) -> Result<Config, SourceError> {
         Some(Value::Bool(b)) => cfg.strict_privacy = *b,
         Some(_) => return bad("strict_privacy: true or false".into()),
     }
+    match user.get("report_levels") {
+        None => {}
+        Some(Value::Array(items)) if !items.is_empty() => {
+            let mut ids = Vec::new();
+            for item in items {
+                let Some(id) = item.as_str().and_then(crate::findings::level_id) else {
+                    return bad(REPORT_LEVELS_TEXT.into());
+                };
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            cfg.report_levels = ids;
+        }
+        Some(_) => return bad(REPORT_LEVELS_TEXT.into()),
+    }
     match user.get("epss_threshold_percent") {
         None | Some(Value::Null) => {}
         Some(Value::Number(n)) if n.as_f64().is_some_and(|x| EPSS_PERCENT.contains(&x)) => {
@@ -601,6 +633,12 @@ pub fn read_config(path: Option<&Path>) -> Result<Config, SourceError> {
         Some(_) => {
             return bad("epss_threshold_percent: a percentage from 0.1 to 50".into());
         }
+    }
+    if let Some(v) = user.get("tracker_reconcile_days") {
+        let Some(days @ 1..=365) = v.as_i64() else {
+            return bad("tracker_reconcile_days: a whole number of days from 1 to 365".into());
+        };
+        cfg.tracker_reconcile_days = days;
     }
     match user.get("update_delay_days") {
         None | Some(Value::Null) => {}

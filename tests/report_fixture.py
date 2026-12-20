@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """A made-up state directory for looking at the report: every kind of
-finding, every level and state, several versions with and without users,
+finding, every level and state, several versions with and without users and services,
 long names, a hostile title. No real data: package names, CVE numbers and
 programs are invented or generic.
 
@@ -51,7 +51,7 @@ def finding(key, level, ftype, pname, *, source="tracker", state="open", title="
     }
     if source == "tracker":
         n = 3000 + next_id[0]
-        f["refs"] = {"code": f"NIXPKGS-2026-{n}", "gh": 570000 + n, "gh_state": ["OPENED"], "gh_seen": at(-1),
+        f["refs"] = {"code": f"NIXPKGS-2026-{n}", "gh": 570000 + n, "gh_state": "ISSUE_OPENED", "gh_seen": at(-1),
                      "created": at(-age - 2)}
         f["attrs"] = [pname]
     if users is not None:
@@ -114,6 +114,8 @@ finding("T:NIXPKGS-2026-3162:libcompress", "critical", "exploited", "libcompress
         users=["chat-desktop", "code-editor", "mail-client"],
         version_users={"libcompress 1.2.0": ["chat-desktop", "code-editor", "mail-client"],
                        "libcompress 1.2.1": ["music-player", "photo-tool", "torrent", "video-player"]},
+        services=["web-ui.service"],
+        version_services={"libcompress 1.2.0": ["web-ui.service"], "libcompress 1.2.1": []},
         exposure={"gens": 34, "of": 34, "unread": 0, "skipped": 0, "first": 710, "last": 743,
                   "since": at(-27)[:10], "until": at(0)[:10], "oldest_kept": 710},
         # A history that changed is drawn as a table, its levels as badges.
@@ -147,7 +149,7 @@ finding("K:CVE-2026-125350", "high", "advisory", "Browser engine", source="kev-f
                "epss": None, "cvss": None, "title": "Browser engine use-after-free vulnerability"}],
         confidence="manual", family="browser engine", members=sorted({p for p, _ in members}),
         fix=fix(("web-browser", "157.0.8103.78", "newer"), ("app-runtime", "43.8.7", "newer"),
-                ("chat-desktop", "7.2.3", "same"), ("video-player", "0.25.3-unstable-2026-10-23", "other")))
+                ("chat-desktop", "7.2.3", "same"), ("video-player", "0.25.3-unstable-2026-10-24", "other")))
 
 # High: exploited, version not confirmed, one package.
 finding("K:CVE-2026-123158", "high", "advisory", "secure-shell", source="kev-family",
@@ -209,7 +211,9 @@ finding("T:NIXPKGS-2026-3301:sync-tool", "high", "likely", "sync-tool",
         installed=[row("3.5.0", "affected")],
         cves=[cve(119741, epss=[0.41, 0.985], cvss=[8.1, "HIGH", NET])],
         fix=fix(("sync-tool", "3.5.0", "affected")),
-        users=[], version_users={"sync-tool 3.5.0": []})
+        # Only a background service runs it.
+        users=[], version_users={"sync-tool 3.5.0": []},
+        services=["sync-daemon.service"], version_services={"sync-tool 3.5.0": ["sync-daemon.service"]})
 
 # A name match (NVD).
 finding("V:CVE-2019-0005:old-parser", "info", "name-match", "old-parser", source="name-match",
@@ -238,6 +242,17 @@ finding("T:NIXPKGS-2026-3999:evil", "info", "other", "evil-pkg",
         title="\u001b[31mRED‮</script><img src=x onerror=alert(1)> `rm -rf` <b>bold</b>",
         installed=[row("1.0", "affected")], cves=[cve(999999)])
 
+# High: an engine family with one program here (last, so the numbers of the
+# screenshots stay). The row names the engine, never the program alone: it
+# once read as a finding about that program.
+finding("K:CVE-2026-125991", "high", "advisory", "WebKit engine", source="kev-family",
+        title="WebKit type confusion vulnerability",
+        installed=[row("49.3", "unknown", pname="mail-client")],
+        cves=[{"id": "CVE-2026-125991", "verdict": "unknown", "kev": {"added": at(-2)[:10], "ransom": False},
+               "epss": None, "cvss": None, "title": "WebKit type confusion vulnerability"}],
+        confidence="manual", family="WebKit engine", members=["mail-client"],
+        fix=fix(("mail-client", "49.3", "same")))
+
 os.makedirs(OUT, exist_ok=True)
 with open(os.path.join(OUT, "findings.json"), "w", encoding="utf-8") as f:
     json.dump({"next_id": next_id[0], "findings": findings}, f)
@@ -246,13 +261,13 @@ with open(os.path.join(OUT, "ignore.json"), "w", encoding="utf-8") as f:
 src = {}
 for name, detail in [("system", "packages: 2011, kernel: 6.18.59"),
                      ("nixpkgs tracker", "issues: 1064, complete since 2026-08-14, pages requested: 5"),
-                     ("wording check", "texts judged: 366, asked today: 7"), ("KEV", "released 2026-11-13, entries: 1781"),
+                     ("wording check", "texts judged: 366, asked today: 7"), ("KEV", "released 2026-11-14, entries: 1781"),
                      ("name match (NVD)", "last run 2026-11-14, name matches: 96"), ("EPSS", "scores from 2026-11-14"),
                      ("channel index", f"stable: {STABLE}, unstable: {UNSTABLE}"),
                      ("kernel", "KEV entries about the kernel: 37"), ("name check", "test packages were found")]:
     src[name] = {"ok": True, "at": at(-0.2), "detail": detail, "error": "", "fails": 0, "ok_at": at(-0.2)}
 if os.environ.get("FAILED_SOURCE"):
-    src["EPSS"] = {"ok": False, "at": at(-0.2), "detail": "scores from 2026-11-12", "error": "the server did not answer",
+    src["EPSS"] = {"ok": False, "at": at(-0.2), "detail": "scores from 2026-11-08", "error": "the server did not answer",
                    "fails": 2, "ok_at": at(-2)}
     # A row the settings fix: the report links it to the settings page.
     src["settings"] = {"ok": False, "at": at(-0.2), "detail": "", "fails": 1, "ok_at": "",
@@ -260,7 +275,7 @@ if os.environ.get("FAILED_SOURCE"):
 status = {"installed_at": at(-30), "last_attempt": at(-0.2), "last_success": at(-0.2), "finished": at(-0.19),
           "schema": 1, "sources": src, "notes": {"attrs": [3797, 224], "kernel_legacy": 25, "name_match_dropped": 0},
           "kernel": {"booted": "6.18.59", "current": "6.18.61"},
-          "pins": {"stable": {"channel": "nixos-26.05", "rev": "6f06d204d8f2", "date": "2026-10-29"}},
+          "pins": {"stable": {"channel": "nixos-26.05", "rev": "6f06d204d8f2", "date": "2026-10-31"}},
           # The releases of each label side by side (check.rs release_table).
           "releases": {"stable": {"channel": "nixos-26.05", "newest": STABLE, "days": 3, "lagged": STABLE,
                                   "pinned": "nixos-26.05.13164.6f06d204d8f2"},

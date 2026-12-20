@@ -157,6 +157,11 @@ pub fn deliver_for_user(
             };
             f.insert("notified_level".into(), level);
             f.insert("notified_at".into(), at);
+            f.remove("notified_kev");
+            if let Some(ids) = mine.and_then(|t| t.get("kev")) {
+                f.insert("notified_kev".into(), ids.clone());
+            }
+            crate::findings::seed_kev(f);
         }
     }
     // The stale warning is a failure: only for those who hear of failures.
@@ -193,6 +198,9 @@ pub fn deliver_for_user(
             let mut t = Map::new();
             t.insert("level".into(), level.clone());
             t.insert("at".into(), at.clone());
+            if let Some(ids) = f.get("notified_kev") {
+                t.insert("kev".into(), ids.clone());
+            }
             new_told.insert(k.to_string(), Value::Object(t));
         }
     }

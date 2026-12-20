@@ -24,6 +24,13 @@
 //! - A CVSS score in digits of another script is skipped (vulnix's
 //!   `float()` reads it).
 //! - A record with more than [`MAX_NODES`] versions is unreadable.
+//! - The scan checks all package spellings and accepts CPE updates
+//!   written without a dash, e.g. `10.6p1` for `10.6-p1`.
+//! - Each node keeps where its configuration says it applies ([`Place`]),
+//!   and the scan leaves out a node of [`Place::Elsewhere`]: vulnix counts
+//!   "Chrome on Android" and "OpenSSH on Alpine Linux" against every
+//!   machine. Working out the place never makes a record unreadable or
+//!   skipped: anything it does not know is [`Place::Unclear`].
 
 use crate::Error;
 use crate::drv::{Package, patched_cves};
@@ -41,10 +48,57 @@ pub enum Spec {
     Ranges(Vec<String>),
 }
 
+/// Where a node's configuration says the product is vulnerable, as far as
+/// a NixOS machine goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// No condition, or a condition this machine meets for certain (an
+    /// unversioned Linux kernel among the systems named).
+    Any,
+    /// Only on systems that are not Linux (Windows, macOS, iOS, Android
+    /// and the like), by the CPE's target software or by every system a
+    /// condition names.
+    Elsewhere,
+    /// A condition that may or may not hold here: a distribution, a
+    /// kernel version, hardware, another program, a target this reading
+    /// does not know, a shape of configuration it does not know.
+    Unclear,
+}
+
+impl Place {
+    /// The word the reduced copy keeps.
+    pub fn word(self) -> &'static str {
+        match self {
+            Place::Any => "any",
+            Place::Elsewhere => "elsewhere",
+            Place::Unclear => "unclear",
+        }
+    }
+
+    fn of_word(w: &str) -> Option<Place> {
+        match w {
+            "any" => Some(Place::Any),
+            "elsewhere" => Some(Place::Elsewhere),
+            "unclear" => Some(Place::Unclear),
+            _ => None,
+        }
+    }
+
+    /// Both conditions together: "elsewhere" wins, then "unclear".
+    fn and(self, other: Place) -> Place {
+        match (self, other) {
+            (Place::Elsewhere, _) | (_, Place::Elsewhere) => Place::Elsewhere,
+            (Place::Unclear, _) | (_, Place::Unclear) => Place::Unclear,
+            _ => Place::Any,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Node {
     pub product: String,
     pub spec: Spec,
+    pub place: Place,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,7 +171,11 @@ fn unquote(cpe: &str) -> String {
 
 /// `parse_matches` for one `cpeMatch` list. Ok(None) when vulnix's parser
 /// raises `ValueError` (the record is skipped).
-fn parse_matches(cpe_match: &Value, nodes: &mut Vec<Node>) -> Result<Option<()>, Error> {
+fn parse_matches(
+    cpe_match: &Value,
+    nodes: &mut Vec<Node>,
+    conf_place: Option<Place>,
+) -> Result<Option<()>, Error> {
     for expr in py_items(cpe_match)? {
         let expr = obj(expr)?;
         if expr.get("vulnerable") != Some(&Value::Bool(true)) {
@@ -171,9 +229,228 @@ fn parse_matches(cpe_match: &Value, nodes: &mut Vec<Node>) -> Result<Option<()>,
         nodes.push(Node {
             product: (*product).to_string(),
             spec,
+            // A configuration of a shape this does not know says nothing,
+            // not even that the CPE's own target is elsewhere: its parts
+            // may be negated.
+            place: conf_place.map_or(Place::Unclear, |p| p.and(target_place(criteria))),
         });
     }
     Ok(Some(()))
+}
+
+/// The fields of a CPE 2.3 name, split at each `:` that is not escaped by
+/// a backslash; the escapes are kept. Used only to work out the place,
+/// never for what vulnix reads (its own split is [`parse_matches`]').
+fn cpe_fields(cpe: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut escaped = false;
+    for (i, c) in cpe.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == ':' {
+            out.push(cpe.get(start..i).unwrap_or_default());
+            start = i.saturating_add(1);
+        }
+    }
+    out.push(cpe.get(start..).unwrap_or_default());
+    out
+}
+
+/// A field that names nothing in particular: any value, or none.
+fn open_field(f: &str) -> bool {
+    f == "*" || f == "-"
+}
+
+/// Operating systems that are not Linux, as the NVD names them: as the
+/// product of a CPE of type `o` (vendor and product) and as a CPE's target
+/// software (`windows`, `macos`, `android`...). A fixed list of systems,
+/// the same for every package: what a configuration names beyond it is
+/// [`Place::Unclear`], never "elsewhere".
+fn other_system(vendor: Option<&str>, product: &str) -> bool {
+    const APPLE: [&str; 9] = [
+        "macos",
+        "mac_os_x",
+        "mac_os",
+        "iphone_os",
+        "ipados",
+        "ios",
+        "watchos",
+        "tvos",
+        "visionos",
+    ];
+    let windows = product == "windows" || product.starts_with("windows_");
+    match vendor {
+        Some("microsoft") => windows,
+        Some("apple") => APPLE.contains(&product),
+        Some("google") => product == "android" || product == "chrome_os",
+        Some(_) => product == "android",
+        None => {
+            windows || APPLE.contains(&product) || product == "android" || product == "chrome_os"
+        }
+    }
+}
+
+/// The place a vulnerable CPE's own fields give: its target software
+/// (field 10) and target hardware (field 11).
+fn target_place(criteria: &str) -> Place {
+    let f = cpe_fields(criteria);
+    let (Some(sw), Some(hw)) = (f.get(10), f.get(11)) else {
+        return Place::Unclear;
+    };
+    let sw_place = if open_field(sw) || *sw == "linux" || *sw == "unix" {
+        Place::Any
+    } else if other_system(None, sw) {
+        Place::Elsewhere
+    } else {
+        Place::Unclear
+    };
+    let hw_place = if open_field(hw) {
+        Place::Any
+    } else {
+        Place::Unclear
+    };
+    sw_place.and(hw_place)
+}
+
+/// One system a condition node names: Linux for certain (the kernel with
+/// no version), a system that is not Linux, or something else.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum System {
+    Linux,
+    Other,
+    Unknown,
+}
+
+fn system_of(m: &Map) -> System {
+    let Some(criteria) = m.get("criteria").and_then(Value::as_str) else {
+        return System::Unknown;
+    };
+    let f = cpe_fields(criteria);
+    let (Some(&"cpe"), Some(&"2.3"), Some(&"o"), Some(vendor), Some(product), Some(version)) =
+        (f.first(), f.get(1), f.get(2), f.get(3), f.get(4), f.get(5))
+    else {
+        return System::Unknown;
+    };
+    let bounded = [
+        "versionStartIncluding",
+        "versionStartExcluding",
+        "versionEndIncluding",
+        "versionEndExcluding",
+    ]
+    .iter()
+    .any(|k| m.contains_key(k));
+    // Version, update, edition, language, software edition, target
+    // software, target hardware, other: all open, or the kernel is a
+    // particular one.
+    let rest_open = f.len() == 13 && f.iter().skip(5).all(|x| open_field(x));
+    if *vendor == "linux" && *product == "linux_kernel" {
+        if open_field(version) && rest_open && !bounded {
+            System::Linux
+        } else {
+            System::Unknown
+        }
+    } else if other_system(Some(vendor), product) {
+        System::Other
+    } else {
+        System::Unknown
+    }
+}
+
+/// Where a configuration says its vulnerable products apply. Read
+/// leniently, after vulnix's own rules decided whether the record is read:
+/// a shape this does not know is None (every node of it "unclear"), never
+/// an error.
+///
+/// - Not an AND of nodes (one node, or nodes joined by OR): every
+///   vulnerable CPE stands alone, [`Place::Any`].
+/// - An AND of one node of vulnerable products and nodes of conditions
+///   (CPEs that are not vulnerable): each condition node is a choice of
+///   systems; it holds here when the unversioned Linux kernel (no other
+///   field narrowed) is one of them, never when every one is a system that
+///   is not Linux. All of them holding is "any", one that never holds is
+///   "elsewhere", anything else (a distribution, a kernel version,
+///   hardware, a program) "unclear"; so is an AND of two nodes of
+///   vulnerable products (each needs the other).
+/// - Shapes not known (None): a negated configuration or node, nested
+///   children, an operator other than AND or OR, a node mixing vulnerable
+///   and other CPEs, a node of several CPEs that is itself an AND, several
+///   nodes without an operator.
+fn conf_place(conf: &Map) -> Option<Place> {
+    let Some(Value::Array(nodes)) = conf.get("nodes") else {
+        return None;
+    };
+    let truthy = |v: &Value| v != &Value::Bool(false);
+    if conf.get("negate").is_some_and(truthy) {
+        return None;
+    }
+    let and = match conf.get("operator") {
+        None if nodes.len() > 1 => return None,
+        None => false,
+        Some(o) => match o.as_str() {
+            Some("AND") => true,
+            Some("OR") => false,
+            _ => return None,
+        },
+    };
+    let mut vulnerable_nodes: usize = 0;
+    let mut conditions: Vec<&Vec<Value>> = Vec::new();
+    for node in nodes {
+        let Value::Object(node) = node else {
+            return None;
+        };
+        if node.get("negate").is_some_and(truthy) || node.contains_key("children") {
+            return None;
+        }
+        let Some(Value::Array(list)) = node.get("cpeMatch") else {
+            return None;
+        };
+        // OR, or AND of a single CPE (the same); anything else is a shape
+        // not known.
+        match node.get("operator").map(Value::as_str) {
+            None | Some(Some("OR")) => {}
+            Some(Some("AND")) if list.len() <= 1 => {}
+            _ => return None,
+        }
+        let vulnerable = list
+            .iter()
+            .filter(|m| m.get("vulnerable") == Some(&Value::Bool(true)))
+            .count();
+        if vulnerable == 0 {
+            conditions.push(list);
+        } else {
+            if vulnerable != list.len() {
+                return None;
+            }
+            vulnerable_nodes = vulnerable_nodes.saturating_add(1);
+        }
+    }
+    if !and {
+        // Nodes joined by OR, or one node: the conditions, if any, join
+        // nothing.
+        return Some(Place::Any);
+    }
+    if vulnerable_nodes != 1 {
+        return Some(Place::Unclear);
+    }
+    let mut place = Place::Any;
+    for list in conditions {
+        let systems: Vec<System> = list
+            .iter()
+            .map(|m| m.as_object().map_or(System::Unknown, system_of))
+            .collect();
+        let node_place = if systems.contains(&System::Linux) {
+            Place::Any
+        } else if !systems.is_empty() && systems.iter().all(|s| *s == System::Other) {
+            Place::Elsewhere
+        } else {
+            Place::Unclear
+        };
+        place = place.and(node_place);
+    }
+    Some(place)
 }
 
 /// Python's `str.isspace()`.
@@ -276,12 +553,13 @@ pub fn reduce(element: &Value) -> Result<Reduced, Error> {
             let Some(list) = conf.get("nodes") else {
                 continue;
             };
+            let place = conf_place(conf);
             for node in py_items(list)? {
                 let node = obj(node)?;
                 let Some(m) = node.get("cpeMatch") else {
                     continue;
                 };
-                if parse_matches(m, &mut nodes)?.is_none() {
+                if parse_matches(m, &mut nodes, place)?.is_none() {
                     return Ok(Reduced::Skip);
                 }
             }
@@ -428,7 +706,8 @@ impl Db {
                 .nodes
                 .iter()
                 .map(|n| {
-                    let mut row = vec![Value::from(n.product.as_str())];
+                    let mut row =
+                        vec![Value::from(n.product.as_str()), Value::from(n.place.word())];
                     match &n.spec {
                         Spec::Exact(v) => {
                             row.push("=".into());
@@ -509,7 +788,13 @@ impl Db {
             for row in rows {
                 let row = row.as_array().ok_or_else(bad)?;
                 let mut texts = row.iter().map(|x| x.as_str().map(str::to_string));
-                let (Some(Some(product)), Some(Some(kind))) = (texts.next(), texts.next()) else {
+                let (Some(Some(product)), Some(Some(place))) = (texts.next(), texts.next()) else {
+                    return Err(bad());
+                };
+                // A row without a place (a copy of reduction 1) is no row:
+                // never read as "applies everywhere".
+                let place = Place::of_word(&place).ok_or_else(bad)?;
+                let Some(Some(kind)) = texts.next() else {
                     return Err(bad());
                 };
                 let rest: Option<Vec<String>> = texts.collect();
@@ -526,7 +811,11 @@ impl Db {
                     }
                     _ => return Err(bad()),
                 };
-                nodes.push(Node { product, spec });
+                nodes.push(Node {
+                    product,
+                    spec,
+                    place,
+                });
             }
             if db.at.contains_key(id) {
                 return Err(bad());
@@ -570,15 +859,26 @@ fn in_range(version: &str, bound: &str) -> Result<bool, Error> {
     })
 }
 
+fn exact_version(expected: &str, installed: &str) -> bool {
+    expected == installed
+        || expected.rsplit_once('-').is_some_and(|(base, update)| {
+            update.starts_with(|c: char| c.is_ascii_alphabetic())
+                && installed.strip_prefix(base) == Some(update)
+        })
+}
+
 /// `Vulnerability.match`: does any node for `product` cover `version`.
-fn covers(cve: &Cve, product: &str, version: &str) -> Result<bool, Error> {
+/// With `honour_place`, a node of [`Place::Elsewhere`] covers nothing, so a
+/// version is left out only when every node that would cover it is about
+/// other systems.
+fn covers(cve: &Cve, product: &str, version: &str, honour_place: bool) -> Result<bool, Error> {
     for n in &cve.nodes {
-        if n.product != product {
+        if n.product != product || (honour_place && n.place == Place::Elsewhere) {
             continue;
         }
         match &n.spec {
             Spec::Exact(v) => {
-                if v == version {
+                if v == version || (honour_place && exact_version(v, version)) {
                     return Ok(true);
                 }
             }
@@ -618,6 +918,8 @@ fn release_like(version: &str) -> bool {
 /// - An exact version covers that version. Kept as "V-U" (the CPE's
 ///   version and update fields, "10.6-p1"), it also covers "VU" when U
 ///   starts with a letter, as nixpkgs writes OpenSSH 10.6p1.
+/// - Only a node of [`Place::Any`]: a condition that may not hold here
+///   (a distribution, hardware, another system) proves nothing.
 /// - A range covers only with an upper bound ("<" or "<="): "from X on"
 ///   alone would stay true after every update. And only a version that
 ///   reads as a release number ([`release_like`]).
@@ -625,18 +927,12 @@ fn release_like(version: &str) -> bool {
 /// A record that does not cover a version says nothing about it.
 pub fn affects(cve: &Cve, is_product: &dyn Fn(&str) -> bool, version: &str) -> Result<bool, Error> {
     for n in &cve.nodes {
-        if !is_product(&n.product) {
+        if !is_product(&n.product) || n.place != Place::Any {
             continue;
         }
         match &n.spec {
             Spec::Exact(v) => {
-                if v == version {
-                    return Ok(true);
-                }
-                if let Some((base, update)) = v.rsplit_once('-')
-                    && update.starts_with(|c: char| c.is_ascii_alphabetic())
-                    && version.strip_prefix(base) == Some(update)
-                {
+                if exact_version(v, version) {
                     return Ok(true);
                 }
             }
@@ -697,8 +993,18 @@ fn in_range_wide(version: &str, bound: &str) -> Result<bool, Error> {
 }
 
 /// One node's versions in words: "chrome before 157.0.8103.50", "openssl
-/// from 3.4.0 before 3.4.8", "openssh 10.6-p1".
+/// from 3.4.0 before 3.4.8", "openssh 10.6-p1", with ", on other systems
+/// only" or ", under conditions" when its place is not "any".
 pub fn node_text(n: &Node) -> String {
+    let text = spec_text(n);
+    match n.place {
+        Place::Any => text,
+        Place::Elsewhere => format!("{text}, on other systems only"),
+        Place::Unclear => format!("{text}, under conditions"),
+    }
+}
+
+fn spec_text(n: &Node) -> String {
     match &n.spec {
         Spec::Exact(v) => format!("{} {v}", n.product),
         Spec::Ranges(bounds) => {
@@ -743,7 +1049,12 @@ impl<'a> Index<'a> {
     }
 
     /// `NVD.affected`: the CVEs whose nodes for `product` cover `version`.
-    fn affected(&self, product: &str, version: &str) -> Result<Vec<&'a str>, Error> {
+    fn affected(
+        &self,
+        product: &str,
+        version: &str,
+        honour_place: bool,
+    ) -> Result<Vec<&'a str>, Error> {
         let mut out = Vec::new();
         for c in self
             .by_product
@@ -751,7 +1062,7 @@ impl<'a> Index<'a> {
             .map(Vec::as_slice)
             .unwrap_or_default()
         {
-            if covers(c, product, version)? {
+            if covers(c, product, version, honour_place)? {
                 out.push(c.id.as_str());
             }
         }
@@ -787,39 +1098,52 @@ pub struct Hit {
     pub cves: Vec<String>,
 }
 
-/// `Derive.check`: the first name variant with a CVE not named in the
-/// patches gives the CVEs.
-fn check(index: &Index, p: &Package) -> Result<Vec<String>, Error> {
+/// Check all spellings. Only the reference comparison stops at the
+/// first nonempty result, which may contain no KEV at all.
+fn check(index: &Index, p: &Package, honour_place: bool) -> Result<Vec<String>, Error> {
     let patched: HashSet<String> = patched_cves(&p.patches).into_iter().collect();
+    let mut found = Vec::new();
     for cand in candidates(&p.pname) {
-        let mut found: Vec<String> = index
-            .affected(&cand, &p.version)?
-            .into_iter()
-            .filter(|id| !patched.contains(*id))
-            .map(str::to_string)
-            .collect();
-        if !found.is_empty() {
-            found.sort();
-            found.dedup();
-            return Ok(found);
+        found.extend(
+            index
+                .affected(&cand, &p.version, honour_place)?
+                .into_iter()
+                .filter(|id| !patched.contains(*id))
+                .map(str::to_string),
+        );
+        if !honour_place && !found.is_empty() {
+            break;
         }
     }
-    Ok(Vec::new())
+    found.sort();
+    found.dedup();
+    Ok(found)
 }
 
-/// vulnix's scan of a set of packages: a package counts once per name and
-/// patches (vulnix keeps them in a set), the hits sorted by name and
+/// Scan a set of packages, without the nodes about other
+/// systems ([`Place::Elsewhere`]). A package counts once per name,
+/// version and patches. The hits are sorted by name and
 /// version as vulnix prints them (ties, which vulnix leaves in an order
 /// that changes between runs, by name and patches).
 pub fn scan(db: &Db, packages: &[Package]) -> Result<Vec<Hit>, Error> {
+    scan_with(db, packages, true)
+}
+
+/// [`scan`] as vulnix scans, every node counted wherever it applies: for
+/// the comparison with vulnix only.
+pub fn scan_as_vulnix(db: &Db, packages: &[Package]) -> Result<Vec<Hit>, Error> {
+    scan_with(db, packages, false)
+}
+
+fn scan_with(db: &Db, packages: &[Package], honour_place: bool) -> Result<Vec<Hit>, Error> {
     let index = Index::new(db);
-    let mut seen: HashSet<(&str, &str)> = HashSet::new();
+    let mut seen = HashSet::new();
     let mut hits: Vec<(Hit, &str)> = Vec::new();
     for p in packages {
-        if !seen.insert((p.name.as_str(), p.patches.as_str())) {
+        if !seen.insert((&p.name, &p.patches, honour_place.then_some(&p.version))) {
             continue;
         }
-        let cves = check(&index, p)?;
+        let cves = check(&index, p, honour_place)?;
         if !cves.is_empty() {
             hits.push((
                 Hit {
@@ -905,6 +1229,7 @@ mod tests {
                 nodes: vec![Node {
                     product: "foo_bar".into(),
                     spec: Spec::Ranges(vec![">=1.0".into(), "<2".into()]),
+                    place: Place::Any,
                 }],
             },
             Replace::Always,
@@ -924,6 +1249,26 @@ mod tests {
             ],
         );
         assert_eq!(hits.map(|h| h.len()), Ok(1));
+        let mut both = Db::new();
+        for (id, product) in [("CVE-2024-0001", "foo-bar"), ("CVE-2024-0002", "foo_bar")] {
+            both.put(
+                Cve {
+                    id: id.into(),
+                    modified: String::new(),
+                    cvss: None,
+                    nodes: vec![Node {
+                        product: product.into(),
+                        spec: Spec::Exact("1.5".into()),
+                        place: Place::Any,
+                    }],
+                },
+                Replace::Always,
+            );
+        }
+        let pkgs = [p("foo-bar-1.5", "")];
+        let count = |hits: Vec<Hit>| hits.iter().map(|h| h.cves.len()).sum::<usize>();
+        assert_eq!(scan(&both, &pkgs).map(count), Ok(2));
+        assert_eq!(scan_as_vulnix(&both, &pkgs).map(count), Ok(1));
         let saved = db.save(&Value::from("h"));
         let back = Db::load(&saved).map(|(h, d)| (h, d.len()));
         assert_eq!(back, Ok((Value::from("h"), 1)));
@@ -936,6 +1281,7 @@ mod tests {
         let node = |product: &str, spec: Spec| Node {
             product: product.into(),
             spec,
+            place: Place::Any,
         };
         let cve = Cve {
             id: "CVE-2026-1".into(),
@@ -955,6 +1301,8 @@ mod tests {
             "the update without the dash"
         );
         assert!(!ok("openssh", "10.6p2") && !ok("openssh", "10.6"));
+        assert_eq!(covers(&cve, "openssh", "10.6p1", true), Ok(true));
+        assert_eq!(covers(&cve, "openssh", "10.6p1", false), Ok(false));
         assert!(ok("baz", "1.5") && !ok("baz", "2.0"));
         assert!(
             !ok("wide", "1.10") && ok("wide", "1.9.9"),
@@ -973,5 +1321,232 @@ mod tests {
             cve.nodes.get(1).map(node_text).as_deref(),
             Some("baz before 2.0")
         );
+    }
+
+    /// A record of one configuration, its nodes as JSON text.
+    fn conf_rec(operator: Option<&str>, nodes: &str) -> Cve {
+        let op = operator.map_or(String::new(), |o| format!(r#""operator":"{o}","#));
+        let text =
+            format!(r#"{{"cve":{{"id":"CVE-9","configurations":[{{{op}"nodes":[{nodes}]}}]}}}}"#);
+        match rec(&text) {
+            Ok(Reduced::Keep(c)) => c,
+            other => {
+                unreachable_case(&other);
+                Cve {
+                    id: String::new(),
+                    modified: String::new(),
+                    cvss: None,
+                    nodes: Vec::new(),
+                }
+            }
+        }
+    }
+
+    fn places(c: &Cve) -> Vec<Place> {
+        c.nodes.iter().map(|n| n.place).collect()
+    }
+
+    const APP: &str = r#"{"operator":"OR","negate":false,"cpeMatch":[{"vulnerable":true,"criteria":"cpe:2.3:a:openbsd:openssh:*:*:*:*:*:*:*:*","versionEndExcluding":"10.6"}]}"#;
+
+    fn cond(cpes: &[&str]) -> String {
+        let list: Vec<String> = cpes
+            .iter()
+            .map(|c| format!(r#"{{"vulnerable":false,"criteria":"{c}"}}"#))
+            .collect();
+        format!(
+            r#"{{"operator":"OR","negate":false,"cpeMatch":[{}]}}"#,
+            list.join(",")
+        )
+    }
+
+    #[test]
+    fn places_of_configurations() {
+        let linux = "cpe:2.3:o:linux:linux_kernel:-:*:*:*:*:*:*:*";
+        let windows = "cpe:2.3:o:microsoft:windows:-:*:*:*:*:*:*:*";
+        let mac = "cpe:2.3:o:apple:macos:-:*:*:*:*:*:*:*";
+        let alpine = "cpe:2.3:o:alpinelinux:alpine_linux:*:*:*:*:*:*:*:*";
+        let both = |c: &str| format!("{APP},{}", cond(&[c]));
+        // No condition.
+        assert_eq!(places(&conf_rec(None, APP)), vec![Place::Any]);
+        // The OpenSSH record of 2026: on Alpine Linux only (musl, no PAM).
+        assert_eq!(
+            places(&conf_rec(Some("AND"), &both(alpine))),
+            vec![Place::Unclear]
+        );
+        assert_eq!(
+            places(&conf_rec(Some("AND"), &both(windows))),
+            vec![Place::Elsewhere]
+        );
+        assert_eq!(
+            places(&conf_rec(
+                Some("AND"),
+                &format!("{APP},{}", cond(&[windows, linux, mac]))
+            )),
+            vec![Place::Any],
+            "Linux is one of the systems"
+        );
+        assert_eq!(
+            places(&conf_rec(
+                Some("AND"),
+                &format!("{APP},{}", cond(&[windows, alpine]))
+            )),
+            vec![Place::Unclear],
+            "a distribution is not known to hold or not"
+        );
+        assert_eq!(
+            places(&conf_rec(
+                Some("AND"),
+                &both("cpe:2.3:o:linux:linux_kernel:5.10:*:*:*:*:*:*:*")
+            )),
+            vec![Place::Unclear],
+            "a kernel version"
+        );
+        assert_eq!(
+            places(&conf_rec(
+                Some("AND"),
+                &both("cpe:2.3:h:vendor:router:-:*:*:*:*:*:*:*")
+            )),
+            vec![Place::Unclear],
+            "hardware"
+        );
+        assert_eq!(
+            places(&conf_rec(Some("AND"), &format!("{APP},{APP}"))),
+            vec![Place::Unclear, Place::Unclear],
+            "two vulnerable products that need each other"
+        );
+        let negated = cond(&[linux]).replace(r#""negate":false"#, r#""negate":true"#);
+        assert_eq!(
+            places(&conf_rec(Some("AND"), &format!("{APP},{negated}"))),
+            vec![Place::Unclear]
+        );
+        // Shapes not known: nothing is proven, and the CPE's own target
+        // does not make them "elsewhere" either (the parts may be negated).
+        let android = APP.replace("openssh:*:*:*:*:*:*:*:*", "openssh:*:*:*:*:*:android:*:*");
+        let negated_conf = format!(
+            r#"{{"cve":{{"id":"CVE-9","configurations":[{{"negate":true,"nodes":[{android}]}}]}}}}"#
+        );
+        assert!(
+            matches!(rec(&negated_conf), Ok(Reduced::Keep(c)) if places(&c) == vec![Place::Unclear])
+        );
+        assert_eq!(
+            places(&conf_rec(Some("XOR"), &android)),
+            vec![Place::Unclear]
+        );
+        let odd = android.replace(r#""operator":"OR""#, r#""operator":"NAND""#);
+        assert_eq!(
+            places(&conf_rec(None, &odd)),
+            vec![Place::Unclear],
+            "a node operator not known, even with one CPE"
+        );
+        let two = APP
+            .replace(r#""operator":"OR""#, r#""operator":"AND""#)
+            .replace(
+                "}]}",
+                r#"},{"vulnerable":true,"criteria":"cpe:2.3:a:openbsd:other:*:*:*:*:*:*:*:*","versionEndExcluding":"2"}]}"#,
+            );
+        assert_eq!(
+            places(&conf_rec(None, &two)),
+            vec![Place::Unclear, Place::Unclear],
+            "one node of two products that need each other"
+        );
+        assert_eq!(
+            places(&conf_rec(
+                Some("AND"),
+                &both("cpe:2.3:o:linux:linux_kernel:-:*:*:*:*:*:s390x:*")
+            )),
+            vec![Place::Unclear],
+            "the kernel on one kind of hardware"
+        );
+        // Conditions in an OR configuration join nothing.
+        assert_eq!(
+            places(&conf_rec(Some("OR"), &both(windows))),
+            vec![Place::Any]
+        );
+        // The CPE's own target software and hardware.
+        let target = |sw: &str, hw: &str| {
+            let app = APP.replace(
+                "openssh:*:*:*:*:*:*:*:*",
+                &format!("openssh:*:*:*:*:*:{sw}:{hw}:*"),
+            );
+            places(&conf_rec(None, &app))
+        };
+        assert_eq!(target("android", "*"), vec![Place::Elsewhere]);
+        assert_eq!(target("windows", "*"), vec![Place::Elsewhere]);
+        assert_eq!(target("linux", "*"), vec![Place::Any]);
+        assert_eq!(target("-", "-"), vec![Place::Any]);
+        assert_eq!(
+            target("python", "*"),
+            vec![Place::Unclear],
+            "unknown target"
+        );
+        assert_eq!(
+            target("*", "arm64"),
+            vec![Place::Unclear],
+            "one architecture"
+        );
+        // An escaped colon does not move the fields.
+        assert_eq!(cpe_fields(r"cpe:2.3:a:v:p\:q:1:*").get(4), Some(&r"p\:q"));
+    }
+
+    #[test]
+    fn places_in_scan_raise_and_copy() {
+        let node = |spec: &str, place: Place| Node {
+            product: "chrome".into(),
+            spec: Spec::Ranges(vec![spec.into()]),
+            place,
+        };
+        // Chrome before 100 on Linux, before 120 on Windows only: 110 is
+        // covered by the Windows branch alone.
+        let cve = Cve {
+            id: "CVE-2026-2".into(),
+            modified: String::new(),
+            cvss: None,
+            nodes: vec![node("<100", Place::Any), node("<120", Place::Elsewhere)],
+        };
+        let mut db = Db::new();
+        db.put(cve.clone(), Replace::Always);
+        let pkg = |v: &str| Package {
+            name: format!("chrome-{v}"),
+            pname: "chrome".into(),
+            version: v.into(),
+            patches: String::new(),
+        };
+        let count = |v: &str| scan(&db, &[pkg(v)]).map(|h| h.len());
+        assert_eq!(
+            count("110"),
+            Ok(0),
+            "only the branch of another system covers it"
+        );
+        assert_eq!(count("90"), Ok(1));
+        assert_eq!(scan_as_vulnix(&db, &[pkg("110")]).map(|h| h.len()), Ok(1));
+        let is = |p: &str| p == "chrome";
+        assert_eq!(affects(&cve, &is, "110"), Ok(false));
+        assert_eq!(affects(&cve, &is, "90"), Ok(true));
+        let unclear = Cve {
+            nodes: vec![node("<100", Place::Unclear)],
+            ..cve.clone()
+        };
+        assert_eq!(
+            affects(&unclear, &is, "90"),
+            Ok(false),
+            "a condition proves nothing"
+        );
+        let mut udb = Db::new();
+        udb.put(unclear.clone(), Replace::Always);
+        assert_eq!(
+            scan(&udb, &[pkg("90")]).map(|h| h.len()),
+            Ok(1),
+            "an unclear condition keeps the lead"
+        );
+        assert_eq!(
+            unclear.nodes.first().map(node_text).as_deref(),
+            Some("chrome before 100, under conditions")
+        );
+        // The place survives the copy; a row without one (written before
+        // places were kept) is a damaged copy, never "any".
+        let back = Db::load(&db.save(&Value::from("h"))).map(|(_, d)| d.get("CVE-2026-2").cloned());
+        assert_eq!(back, Ok(Some(cve)));
+        assert!(Db::load(b"\"h\"\n[\"CVE-1\",\"\",null,[[\"p\",\"<\",\"<2\"]]]\n").is_err());
+        assert!(Db::load(b"\"h\"\n[\"CVE-1\",\"\",null,[[\"p\",\"any\"]]]\n").is_err());
     }
 }

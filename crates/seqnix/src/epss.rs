@@ -152,6 +152,12 @@ pub fn parse_epss(
     out.insert("schema".into(), Value::from(SCHEMA));
     out.insert("score_date".into(), date.map_or(Value::Null, Value::from));
     out.insert("fetched".into(), now.iso().into());
+    // Kept beside the scores: an empty or cut `scores` is a damaged copy,
+    // not "no CVE has a score" (an empty list is a real answer).
+    out.insert(
+        "count".into(),
+        Value::from(i64::try_from(scores.len()).unwrap_or(i64::MAX)),
+    );
     out.insert("scores".into(), Value::Object(scores));
     Ok(Value::Object(out))
 }
@@ -160,7 +166,16 @@ pub fn parse_epss(
 pub fn check_copy(e: &Value, now: Timestamp) -> Result<(), SourceError> {
     let damaged = || SourceError("the local copy of EPSS is damaged".into());
     if e.get("schema").and_then(Value::as_i64) != Some(SCHEMA)
-        || e.get("scores").and_then(Value::as_object).is_none()
+        || !e.get("scores").and_then(Value::as_object).is_some_and(|scores| {
+            scores.values().all(|pair| {
+                matches!(pair.as_array(), Some([score, percentile])
+                    if [score, percentile].iter().all(|n| n.as_f64().is_some_and(|x| (0.0..=1.0).contains(&x))))
+            }) && e
+                .get("count")
+                .and_then(Value::as_i64)
+                .and_then(|n| usize::try_from(n).ok())
+                == Some(scores.len())
+        })
     {
         return Err(damaged());
     }

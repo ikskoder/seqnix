@@ -51,6 +51,16 @@ rec {
       description = "Which flake input each label is, for `lockFile`.";
     };
 
+    trackerReconcileDays = mkOption {
+      type = types.ints.between 1 365;
+      default = 30;
+      example = 7;
+      description = ''
+        Days between full reads of the tracker window to catch deletions
+        and missed edits. Other checks ask only for new and changed issues.
+      '';
+    };
+
     cveRecords = mkOption {
       type = types.bool;
       default = true;
@@ -89,6 +99,18 @@ rec {
         channel release, some 150 to 300 MB a month), and the pin advice
         covers only pins on a release seqnix holds anyway. It does not hide
         what the binary cache, the DNS server or the network see.
+      '';
+    };
+
+    reportLevels = mkOption {
+      type = types.listOf (types.enum [ "critical" "high" "medium" "low" ]);
+      default = [ "critical" "high" "medium" ];
+      example = [ "critical" "high" ];
+      description = ''
+        The levels the HTML report shows when it opens. The other levels are
+        still counted at the top of the report, and a click on one shows its
+        findings. It changes nothing else: what is found and what notifies
+        stay the same.
       '';
     };
 
@@ -163,7 +185,8 @@ rec {
           Optional. A decision model that judges whether the wording of a
           record says the release itself was compromised (a backdoor, a
           trojanised release), instead of the built-in pattern. Empty: off,
-          nothing is sent anywhere.
+          nothing is sent anywhere, and a match of the built-in pattern
+          is "not confirmed" (high), never critical.
 
           `jev`: TypeSafe AI. `gemini`: Google's Gemini Decisions API.
           `microsoft`: Microsoft-Decision-1 in your Foundry resource (needs
@@ -364,6 +387,10 @@ rec {
         assertion = cfg.lockInputs == { } || (cfg.lockFile != null && cfg.lockFile != "");
         message = "services.seqnix.lockInputs needs lockFile, the flake.lock they are read from.";
       }
+      {
+        assertion = cfg.reportLevels != [ ];
+        message = "services.seqnix.reportLevels: name at least one level the report shows when it opens.";
+      }
     ];
 
   configFile = cfg: configFileWith cfg { };
@@ -380,6 +407,7 @@ rec {
           lock_file = if cfg.lockFile == null then "" else cfg.lockFile;
           lock_inputs = cfg.lockInputs;
           cve_records = cfg.cveRecords;
+          tracker_reconcile_days = cfg.trackerReconcileDays;
           classifier = {
             inherit (cfg.classifier) provider model url threshold;
             key_file = cfg.classifier.keyFile;
@@ -395,6 +423,9 @@ rec {
         }
         // lib.optionalAttrs cfg.strictPrivacy {
           strict_privacy = true;
+        }
+        // lib.optionalAttrs (cfg.reportLevels != [ "critical" "high" "medium" ]) {
+          report_levels = cfg.reportLevels;
         }
         ) extra
       )

@@ -31,7 +31,7 @@ pub enum Op {
 pub enum Constraint {
     /// `*`: every version.
     Any,
-    /// Clauses that must all hold.
+    /// An interval (all bounds must hold) or a list of alternative equalities.
     Clauses(Vec<(Op, String)>),
 }
 
@@ -250,7 +250,11 @@ pub fn parse_constraint(cstr: &str) -> Option<Constraint> {
         .iter()
         .filter(|(op, _)| matches!(op, Op::Lt | Op::Le))
         .count();
-    if lower > 1 || upper > 1 || clauses.is_empty() {
+    if lower > 1
+        || upper > 1
+        || clauses.is_empty()
+        || ((lower > 0 || upper > 0) && clauses.iter().any(|(op, _)| *op == Op::Eq))
+    {
         return None;
     }
     Some(Constraint::Clauses(clauses))
@@ -262,6 +266,9 @@ pub fn parse_constraint(cstr: &str) -> Option<Constraint> {
 /// against 10.6p1, "=<2.42" against 2.42-103, "==8.0" against 8.0.1. Whether
 /// the author meant to include those is not in the data.
 pub fn holds(v: &str, op: Op, bound: &str) -> Option<bool> {
+    if v != bound && (snapshot(v) || snapshot(bound)) {
+        return None;
+    }
     let cv = comps(v);
     let cb = comps(bound);
     if matches!(op, Op::Le | Op::Eq) && cv.len() > cb.len() && cv.starts_with(&cb) {
@@ -274,6 +281,15 @@ pub fn holds(v: &str, op: Op, bound: &str) -> Option<bool> {
         Op::Gt => c == Ordering::Greater,
         Op::Ge => c != Ordering::Less,
         Op::Eq => c == Ordering::Equal,
+    })
+}
+
+pub fn snapshot(v: &str) -> bool {
+    v.split(['.', '-', '_']).any(|s| {
+        matches!(
+            s.to_ascii_lowercase().as_str(),
+            "unstable" | "git" | "nightly" | "snapshot"
+        )
     })
 }
 
@@ -315,6 +331,13 @@ pub fn judge(version: &str, constraints: &[(&str, Option<&str>)]) -> Verdict {
         if *status == "unknown" {
             let inside = match cstr.and_then(parse_constraint) {
                 None | Some(Constraint::Any) => true,
+                Some(Constraint::Clauses(clauses))
+                    if clauses.iter().all(|(op, _)| *op == Op::Eq) =>
+                {
+                    clauses
+                        .iter()
+                        .any(|(op, b)| holds(version, *op, b) != Some(false))
+                }
                 Some(Constraint::Clauses(clauses)) => !clauses
                     .iter()
                     .any(|(op, b)| holds(version, *op, b) == Some(false)),
@@ -335,7 +358,9 @@ pub fn judge(version: &str, constraints: &[(&str, Option<&str>)]) -> Verdict {
                         uppers.push((*op, b.clone()));
                     }
                 }
-                [(Op::Eq, b)] => exact.push(b.clone()),
+                _ if clauses.iter().all(|(op, _)| *op == Op::Eq) => {
+                    exact.extend(clauses.into_iter().map(|(_, b)| b))
+                }
                 _ => ranged.push(clauses),
             },
         }
@@ -364,7 +389,7 @@ pub fn judge(version: &str, constraints: &[(&str, Option<&str>)]) -> Verdict {
             if m.is_empty()
                 && !uppers
                     .iter()
-                    .all(|(_, b)| vercmp(version, b) != Ordering::Less)
+                    .all(|(op, b)| holds(version, *op, b) == Some(false))
             {
                 unknown = true;
             }
@@ -534,6 +559,13 @@ mod tests {
     #[test]
     fn port_edges() {
         use Verdict::{Affected, Unaffected, Unknown};
+        assert_eq!(judge("1.2.0", &[a("==1.2.0, 1.2.2")]), Affected);
+        assert_eq!(judge("1.2.1", &[a("==1.2.0, 1.2.2")]), Unknown);
+        assert_eq!(judge("0-unstable-2026-12-12", &[a("<1.2.1")]), Unknown);
+        assert_eq!(
+            judge("0-unstable-2026-12-12", &[a("==0-unstable-2026-12-12")]),
+            Affected
+        );
         // longer than u64, compared without parsing
         assert_eq!(
             vercmp("1.20261113120000123456789", "1.20261113120000123456788"),

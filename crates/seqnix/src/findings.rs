@@ -161,6 +161,7 @@ pub fn merge_findings(
     store: &mut Map,
     cands: &Cands,
     can_resolve: &CanResolve,
+    held: &BTreeSet<String>,
     now_s: &str,
     inv: &Inventory,
     tops: &BTreeMap<String, Vec<String>>,
@@ -177,6 +178,11 @@ pub fn merge_findings(
     let roots_value = Value::Array(roots_present.iter().map(|r| r.as_str().into()).collect());
     let total = cands.len();
     for (done, (key, c)) in cands.iter().enumerate() {
+        if held.contains(key) {
+            // Kept as it was: still a candidate, so the closing pass leaves
+            // it alone too.
+            continue;
+        }
         let level = c
             .data
             .get("level")
@@ -226,6 +232,7 @@ pub fn merge_findings(
             .and_then(Value::as_object_mut)
             .ok_or_else(damaged)?;
         if exists {
+            seed_kev(f);
             if req(f, "state")?.as_str() == Some("resolved") {
                 // Closed for a day or more, it is told afresh: the reader
                 // took the closing as the end of it. Back within a day (a
@@ -250,6 +257,7 @@ pub fn merge_findings(
                 {
                     f.insert("notified_level".into(), Value::Null);
                     f.insert("notified_at".into(), Value::Null);
+                    f.remove("notified_kev");
                     f.insert("episode".into(), now_s.into());
                 }
                 f.insert("state".into(), "open".into());
@@ -355,7 +363,8 @@ pub fn merge_findings(
         if frank >= rank("watch") && matches!(source.as_str(), "tracker" | "name-match") {
             // Users per installed version (the unaffected ones too, the
             // report can show them), and `users`, the programs behind the
-            // affected and unknown versions together. Asked again only when
+            // affected and unknown versions together. The services (`services`,
+            // `version_services`) alike. Asked again only when
             // what they depend on changed (`users_basis`): a list asked for
             // once, when the finding appeared, went stale with the first
             // update.
@@ -386,14 +395,22 @@ pub fn merge_findings(
             let basis = users_basis(tops, &all_paths, &row_keys);
             let kept = f.get("users_basis").and_then(Value::as_str) == Some(basis.as_str())
                 && f.get("users").is_some_and(crate::display::users_value_ok)
-                && f.get("version_users")
-                    .and_then(Value::as_object)
-                    .is_some_and(|by| {
-                        rows.iter().all(|(pn, ver, _)| {
-                            by.get(&format!("{pn} {ver}"))
-                                .is_some_and(crate::display::users_value_ok)
-                        })
-                    });
+                && f.get("services")
+                    .is_some_and(crate::display::services_value_ok)
+                && [
+                    (
+                        "version_users",
+                        crate::display::users_value_ok as fn(&Value) -> bool,
+                    ),
+                    ("version_services", crate::display::services_value_ok),
+                ]
+                .iter()
+                .all(|(field, ok)| {
+                    f.get(field).and_then(Value::as_object).is_some_and(|by| {
+                        rows.iter()
+                            .all(|(pn, ver, _)| by.get(&format!("{pn} {ver}")).is_some_and(ok))
+                    })
+                });
             if !kept {
                 // The slow part of a check after a system update: nix-store
                 // is asked about every finding again.
@@ -403,19 +420,24 @@ pub fn merge_findings(
                 let mut failed = false;
                 let mut ask = |p: &BTreeSet<String>, name: &str, seen: &mut Seen| {
                     if p.is_empty() {
-                        return Value::Null;
+                        return (Value::Null, Value::Null);
                     }
                     let u = users_of(p, tops, name, seen);
-                    failed |= u.is_null();
+                    failed |= u.0.is_null();
                     u
                 };
-                let users = ask(&paths, &fpname, seen);
+                let (users, services) = ask(&paths, &fpname, seen);
                 let mut by = Map::new();
+                let mut by_services = Map::new();
                 for (pn, ver, p) in &rows {
-                    by.insert(format!("{pn} {ver}"), ask(p, pn, seen));
+                    let (u, s) = ask(p, pn, seen);
+                    by.insert(format!("{pn} {ver}"), u);
+                    by_services.insert(format!("{pn} {ver}"), s);
                 }
                 f.insert("users".into(), users);
+                f.insert("services".into(), services);
                 f.insert("version_users".into(), Value::Object(by));
+                f.insert("version_services".into(), Value::Object(by_services));
                 if failed {
                     f.remove("users_basis");
                 } else {
@@ -426,6 +448,7 @@ pub fn merge_findings(
             // Not asked at this level or for this source: an older answer
             // would be shown as if it were current.
             f.remove("version_users");
+            f.remove("version_services");
             f.remove("users_basis");
         }
     }
@@ -518,6 +541,33 @@ fn text_of(v: &Value) -> Result<String, SourceError> {
     }
 }
 
+fn kev_ids(f: &Map) -> BTreeSet<&str> {
+    f.get("cves")
+        .and_then(Value::as_array)
+        .unwrap_or_default()
+        .iter()
+        .filter(|c| c.get("kev").is_some_and(Value::truthy))
+        .filter_map(|c| c.get("id")?.as_str().filter(|s| is_cve(s)))
+        .collect()
+}
+
+/// Upgrade a pre-existing delivery record before overwriting the CVEs.
+pub(crate) fn seed_kev(f: &mut Map) {
+    if f.get("notified_level").is_some_and(Value::truthy) && !f.contains_key("notified_kev") {
+        f.insert(
+            "notified_kev".into(),
+            Value::Array(kev_ids(f).into_iter().map(Value::from).collect()),
+        );
+    }
+}
+
+fn new_kev(f: &Map) -> Option<&str> {
+    let told = f.get("notified_kev")?.as_array()?;
+    kev_ids(f)
+        .into_iter()
+        .find(|id| !told.iter().any(|v| v.as_str() == Some(id)))
+}
+
 /// One line of a notification: only tool-generated text (an id, a store
 /// name checked against a strict character set, CVE ids). Feed text never
 /// goes into a notification.
@@ -529,7 +579,8 @@ pub fn notification_line(f: &Map) -> Result<String, SourceError> {
             cves.push(id);
         }
     }
-    let first = cves.first().copied().unwrap_or("?");
+    let fresh = new_kev(f);
+    let first = fresh.or_else(|| cves.first().copied()).unwrap_or("?");
     let id = text_of(req(f, "id")?)?;
     if req(f, "source")?.as_str() == Some("kev-family") {
         let mut members: Vec<&str> = Vec::new();
@@ -553,6 +604,14 @@ pub fn notification_line(f: &Map) -> Result<String, SourceError> {
     }
     let pn = req(f, "pname")?.as_str().ok_or_else(damaged)?;
     let pn = if pname_ok(pn) { pn } else { "package" };
+    let trigger = req(f, "cves")?
+        .as_array()
+        .unwrap_or_default()
+        .iter()
+        .find(|c| c.get("id").and_then(Value::as_str) == Some(first));
+    let versions = trigger
+        .and_then(|c| c.get("versions"))
+        .and_then(Value::as_array);
     let mut vers: BTreeSet<&str> = BTreeSet::new();
     for i in req(f, "installed")?.as_array().ok_or_else(damaged)? {
         let i = i.as_object().ok_or_else(damaged)?;
@@ -560,20 +619,19 @@ pub fn notification_line(f: &Map) -> Result<String, SourceError> {
             continue;
         }
         let v = req(i, "version")?.as_str().ok_or_else(damaged)?;
-        if version_ok(v) {
+        if version_ok(v) && versions.is_none_or(|vs| vs.iter().any(|x| x.as_str() == Some(v))) {
             vers.insert(v);
         }
     }
     let ftype = req(f, "type")?.as_str().unwrap_or_default();
-    let any_kev = req(f, "cves")?
-        .as_array()
-        .unwrap_or_default()
-        .iter()
-        .any(|c| c.get("kev").is_some_and(Value::truthy));
+    let in_kev = trigger
+        .and_then(|c| c.get("kev"))
+        .is_some_and(Value::truthy);
     let tag = match ftype {
+        _ if fresh.is_some() => "KEV",
         "malicious" => "malicious code",
         "malicious-unconfirmed" => "possible malicious code",
-        _ if any_kev => "KEV",
+        _ if in_kev => "KEV",
         "likely" => "EPSS",
         _ => "CVSS 9+",
     };
@@ -657,7 +715,7 @@ pub fn deliver(
                 continue;
             }
             let told = f.get("notified_level").filter(|v| !v.is_null());
-            let fresh = told.is_none_or(|t| r > rank_of(Some(t)));
+            let fresh = told.is_none_or(|t| r > rank_of(Some(t))) || new_kev(f).is_some();
             let remind = !fresh
                 && req(f, "level")?.as_str() == Some("critical")
                 && f.get("notified_at")
@@ -718,6 +776,10 @@ pub fn deliver(
                         let level = f.get("level").cloned().unwrap_or(Value::Null);
                         f.insert("notified_level".into(), level);
                         f.insert("notified_at".into(), now_s.as_str().into());
+                        f.insert(
+                            "notified_kev".into(),
+                            Value::Array(kev_ids(f).into_iter().map(Value::from).collect()),
+                        );
                     }
                 }
             }

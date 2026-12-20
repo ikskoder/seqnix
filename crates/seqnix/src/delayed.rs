@@ -21,6 +21,7 @@ use crate::index::{Index, Net, channel_url, fetch};
 use crate::json::{Map, Value};
 use crate::releases::{Names, Release, Store};
 use crate::time::{Timestamp, parse_iso};
+use std::collections::BTreeSet;
 
 /// The list of releases: the bucket behind releases.nixos.org, which has
 /// no listing of its own (its page reads this one in the browser).
@@ -333,15 +334,98 @@ pub(crate) fn read_release(
 }
 
 /// What a chosen release brings into the copy.
-const CHOICE: [&str; 4] = ["release", "published", "none", "chosen_at"];
+const CHOICE: [&str; 3] = ["release", "published", "none"];
 
-/// A release whose index was fetched is kept this many days before a newer
-/// one is fetched in its place (the index of almost every channel release
-/// was downloaded otherwise): while a critical
-/// or high finding is open, it moves on the day a newer release turns N
-/// days old. The kept one is still N days old or more, only not the newest
-/// such.
-const KEEP_CHOICE_DAYS: i64 = 7;
+/// When the release N days old is not at hand (it was never a channel's
+/// newest here: the channel released twice between two checks), a release
+/// at hand published at most this many days before it is taken instead of
+/// a download. The owner's choice, made with the files of the
+/// releases a label had as its newest kept for the wait: it replaced a week
+/// for which a release downloaded for the wait stayed chosen.
+const SLACK_DAYS: i64 = 2;
+
+/// At most this many releases a label had as its newest are kept for the
+/// wait (`seen`), so the files stay bounded whatever N and however often
+/// the channel releases (a file is about 7 MB; nixos-26.05 released 7 times
+/// in 14 days). With the thinning below, a wait of up
+/// to 17 days downloads nothing in the steady state; a longer one now and
+/// then.
+const MAX_SEEN: usize = 10;
+
+/// The kept releases are thinned to about one in this many days, or more
+/// days when the wait is long: N + 3 days spread over [`MAX_SEEN`].
+const THIN_DAYS: i64 = 1;
+
+/// How far apart the kept releases may be thinned for a wait of `days`,
+/// in microseconds.
+fn thin_micros(days: u16) -> i64 {
+    let window = i64::from(days).saturating_add(SLACK_DAYS).saturating_add(1);
+    let per = window
+        .saturating_mul(DAY_MICROS)
+        .checked_div(i64::try_from(MAX_SEEN).unwrap_or(i64::MAX))
+        .unwrap_or(0);
+    per.max(THIN_DAYS.saturating_mul(DAY_MICROS))
+}
+
+/// Thins what a label keeps of its earlier newest releases (`seen`) to
+/// what the wait can still take: released into the label no earlier than
+/// N + [`SLACK_DAYS`] + 1 days ago and not ahead of the clock, one dropped
+/// where its neighbours are no further apart than [`thin_micros`], at most
+/// [`MAX_SEEN`], the newest. True when it changed.
+pub(crate) fn thin_seen(index: &mut Map, label: &str, days: u16, now: Timestamp) -> bool {
+    let Some(Value::Object(m)) = index.get_mut(label) else {
+        return false;
+    };
+    let thin = thin_micros(days);
+    let oldest = now.0.saturating_sub(
+        (i64::from(days).saturating_add(SLACK_DAYS).saturating_add(1)).saturating_mul(DAY_MICROS),
+    );
+    let mut v: Vec<(String, i64)> = crate::index::seen_of(&Value::Object(m.clone()))
+        .into_iter()
+        .filter_map(|(r, at)| Some((r, parse_iso(&at)?.0)))
+        .filter(|(_, t)| *t <= now.0 && *t >= oldest)
+        .collect();
+    v.sort_by_key(|(_, t)| *t);
+    // From the newest down: one whose newer and older neighbours are close
+    // enough leaves no gap the wait could not bridge.
+    let mut newer = m
+        .get("since")
+        .and_then(Value::as_str)
+        .and_then(parse_iso)
+        .map_or(now.0, |t| t.0);
+    let mut kept: Vec<(String, i64)> = Vec::new();
+    for i in (0..v.len()).rev() {
+        let Some((r, t)) = v.get(i).cloned() else {
+            continue;
+        };
+        let older = i.checked_sub(1).and_then(|o| v.get(o)).map(|(_, t)| *t);
+        if older.is_some_and(|o| newer.saturating_sub(o) <= thin) {
+            continue;
+        }
+        newer = t;
+        kept.push((r, t));
+    }
+    kept.truncate(MAX_SEEN);
+    kept.reverse();
+    let new: Vec<Value> = kept
+        .into_iter()
+        .map(|(r, t)| Value::from(vec![Value::from(r), Value::from(Timestamp(t).iso())]))
+        .collect();
+    let old = m.get("seen").cloned();
+    let new = (!new.is_empty()).then_some(Value::Array(new));
+    if old == new {
+        return false;
+    }
+    match new {
+        Some(n) => {
+            m.insert("seen".into(), n);
+        }
+        None => {
+            m.remove("seen");
+        }
+    }
+    true
+}
 
 /// Brings the copy of the release `days` old of one channel up to date;
 /// true when it changed. The newest release's copy must be there already
@@ -349,12 +433,13 @@ const KEEP_CHOICE_DAYS: i64 = 7;
 /// and the release is chosen from it on every run, so it moves on the day
 /// it turns N days old; when it cannot be read again, the kept list still
 /// answers (a release in it only gets older) and the failure is reported.
-/// The release's index is fetched only when `store` does not hold it (the
-/// newest release itself, a pin, its file of an earlier run); when that
-/// fails, the release chosen before stays. Unless `want_fresh`, a release
-/// whose index was downloaded for this wait less than [`KEEP_CHOICE_DAYS`]
-/// ago stays chosen instead of a newer one that would be downloaded. On a
-/// failure the copy may still have changed: the caller saves it either way.
+/// The release's index is fetched only when no file the channels name holds
+/// it (a label's newest release, one it had as its newest before, a wait's
+/// earlier choice; never a pin, so the lock does not decide a download);
+/// when that fails, the release chosen before stays. Unless `want_fresh`,
+/// a release at hand published at most [`SLACK_DAYS`] before it is taken
+/// instead of a download. On a failure the copy may still have changed:
+/// the caller saves it either way.
 #[allow(clippy::too_many_arguments)]
 pub fn sync_delayed(
     index: &mut Map,
@@ -438,31 +523,25 @@ pub fn sync_delayed(
         .rev()
         .find(|(n, t)| t.0 <= cutoff && count(n).is_some_and(|c| c <= top))
         .cloned();
-    // The release fetched less than a week ago for this wait, still in the
-    // list and still a candidate: kept instead of fetching the newer one.
-    let keep = old
-        .as_ref()
-        .filter(|_| !want_fresh)
-        .filter(|o| o.get("days").and_then(Value::as_i64) == Some(i64::from(days)))
-        .filter(|o| {
-            o.get("chosen_at")
-                .and_then(Value::as_str)
-                .and_then(parse_iso)
-                .is_some_and(|at| {
-                    at.0 <= now.0
-                        && now.0.saturating_sub(at.0) < KEEP_CHOICE_DAYS.saturating_mul(DAY_MICROS)
-                })
-        })
-        .and_then(|o| o.get("release").and_then(Value::as_str))
-        .and_then(|r| list.iter().find(|(n, _)| n == r))
-        .filter(|(n, t)| t.0 <= cutoff && count(n).is_some_and(|c| c <= top))
-        .filter(|(n, _)| store.load(n))
-        .cloned();
-    // A newer candidate that costs nothing (the newest release itself, a
-    // pin, another label's) is taken at once: the rule saves downloads.
-    let chosen = match (chosen, keep) {
-        (Some((new, _)), Some(kept)) if !store.load(&new) => Some(kept),
-        (chosen, _) => chosen,
+    // What the channels name and what they had as their newest: the files
+    // a choice may take without a download. Never a pin.
+    let mut pool: BTreeSet<String> = crate::index::releases_named(index).into_iter().collect();
+    for (_, e) in index.iter() {
+        pool.extend(crate::index::seen_of(e).into_iter().map(|(r, _)| r));
+    }
+    let held = |store: &mut Store, n: &str| pool.contains(n) && store.load(n);
+    let chosen = match chosen {
+        Some((exact, at)) if !want_fresh && !held(store, &exact) => {
+            let floor = at.0.saturating_sub(SLACK_DAYS.saturating_mul(DAY_MICROS));
+            let near = list
+                .iter()
+                .rev()
+                .filter(|(n, t)| t.0 <= at.0 && t.0 >= floor && count(n).is_some_and(|c| c <= top))
+                .find(|(n, _)| held(store, n))
+                .cloned();
+            near.or(Some((exact, at)))
+        }
+        other => other,
     };
     let mut d = Map::new();
     d.insert("channel".into(), ch.into());
@@ -490,30 +569,15 @@ pub fn sync_delayed(
                 .as_ref()
                 .is_some_and(|o| o.get("release").and_then(Value::as_str) == Some(name.as_str()))
                 && store.load(&name);
-            // When its index was downloaded for this wait: kept with a
-            // reused one, none for one the store held already (the newest
-            // release itself, a pin): keeping that one saves nothing.
-            let mut chosen_at = None;
             let got = if reuse {
-                chosen_at = old.as_ref().and_then(|o| o.get("chosen_at")).cloned();
                 Ok(())
             } else {
-                match read_release(&dir, &name, net, store) {
-                    Ok(true) => {
-                        chosen_at = Some(Value::from(now.iso()));
-                        Ok(())
-                    }
-                    Ok(false) => Ok(()),
-                    Err(e) => Err(e),
-                }
+                read_release(&dir, &name, net, store).map(|_| ())
             };
             match got {
                 Ok(()) => {
                     d.insert("release".into(), name.as_str().into());
                     d.insert("published".into(), at.iso().into());
-                    if let Some(c) = chosen_at {
-                        d.insert("chosen_at".into(), c);
-                    }
                 }
                 Err(e) => {
                     // The release chosen before for this wait stays, with the
@@ -563,10 +627,10 @@ pub fn sync_all_delayed(
     let Some(days) = days else {
         let labels: Vec<String> = index.iter().map(|(k, _)| k.to_string()).collect();
         for k in labels {
-            if let Some(Value::Object(m)) = index.get_mut(&k)
-                && m.remove("delayed").is_some()
-            {
-                changed = true;
+            if let Some(Value::Object(m)) = index.get_mut(&k) {
+                // Without the wait nothing reads what a label had before.
+                changed |= m.remove("delayed").is_some();
+                changed |= m.remove("seen").is_some();
             }
         }
         return (changed, Ok(()));
@@ -574,7 +638,11 @@ pub fn sync_all_delayed(
     let mut failed = Vec::new();
     for (label, ch) in labels {
         let before = index.get(label).and_then(|c| c.get("delayed")).cloned();
-        match sync_delayed(index, store, label, ch, days, want_fresh, net, list_get) {
+        let result = sync_delayed(index, store, label, ch, days, want_fresh, net, list_get);
+        // Whatever the wait answered: what the label keeps for it stays
+        // bounded also while the list cannot be read.
+        changed |= thin_seen(index, label, days, net.now);
+        match result {
             Ok(c) => changed |= c,
             Err(e) => {
                 // The copy may have changed with a failure too (a new list
@@ -660,6 +728,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn what_a_label_keeps_for_the_wait_stays_few_and_spread() {
+        let now = parse_iso("2026-12-06T12:00:00Z").unwrap_or(Timestamp(0));
+        let at = |d: f64| {
+            #[allow(clippy::cast_possible_truncation)]
+            let back = (d * 86_400_000_000.0) as i64;
+            Timestamp(now.0.saturating_sub(back)).iso()
+        };
+        let entry = |seen: &[(&str, f64)]| {
+            let mut m = Map::new();
+            m.insert("since".into(), at(0.1).into());
+            m.insert(
+                "seen".into(),
+                Value::Array(
+                    seen.iter()
+                        .map(|(r, d)| Value::from(vec![Value::from(*r), Value::from(at(*d))]))
+                        .collect(),
+                ),
+            );
+            let mut index = Map::new();
+            index.insert("stable".into(), Value::Object(m));
+            index
+        };
+        let names = |index: &Map| -> Vec<String> {
+            crate::index::seen_of(index.get("stable").unwrap_or(&Value::Null))
+                .into_iter()
+                .map(|(r, _)| r)
+                .collect()
+        };
+        // Daily: all kept. Three in one day: the middle one goes. Older than
+        // N + 3 days or ahead of the clock: gone.
+        let mut ix = entry(&[("a", 4.1), ("b", 3.1), ("c", 2.1), ("d", 1.1)]);
+        assert!(!thin_seen(&mut ix, "stable", 3, now));
+        assert_eq!(names(&ix), ["a", "b", "c", "d"]);
+        let mut ix = entry(&[("a", 2.9), ("b", 2.5), ("c", 2.1), ("d", 1.1)]);
+        assert!(thin_seen(&mut ix, "stable", 3, now));
+        assert_eq!(names(&ix), ["a", "c", "d"]);
+        let mut ix = entry(&[("old", 6.5), ("a", 5.5), ("ahead", -1.0)]);
+        assert!(thin_seen(&mut ix, "stable", 3, now));
+        assert_eq!(names(&ix), ["a"]);
+        // A long wait: at most MAX_SEEN, spread over it.
+        let many: Vec<(String, f64)> = (0..40)
+            .map(|k| (format!("r{k}"), 39.5 - f64::from(k)))
+            .collect();
+        let refs: Vec<(&str, f64)> = many.iter().map(|(r, d)| (r.as_str(), *d)).collect();
+        let mut ix = entry(&refs);
+        assert!(thin_seen(&mut ix, "stable", 30, now));
+        let kept = names(&ix);
+        assert!(kept.len() <= MAX_SEEN && kept.len() >= 8, "{kept:?}");
+        // Spread over the wait, not the ten newest: the oldest kept is
+        // about as old as the wait (r15 is 24.5 days old).
+        let oldest: Option<u32> = kept
+            .first()
+            .and_then(|r| r.strip_prefix('r'))
+            .and_then(|n| n.parse().ok());
+        assert!(oldest.is_some_and(|n| n <= 15), "{kept:?}");
+    }
+
+    #[test]
     fn release_names_as_an_update_wait_reads_them() {
         assert_eq!(
             release_parts("nixos-26.05.14561.b349185bb79c"),
@@ -738,6 +864,7 @@ mod tests {
             data,
             url: String::new(),
             last_modified: String::new(),
+            date: None,
         })
     }
 
@@ -765,7 +892,7 @@ mod tests {
         let p2 = page(
             &[(
                 "nixos/26.05/nixos-26.05.14561.dd",
-                "2026-11-16T16:16:52.000Z",
+                "2026-11-15T16:16:52.000Z",
             )],
             false,
             None,

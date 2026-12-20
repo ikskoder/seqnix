@@ -20,6 +20,8 @@ import subprocess
 import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
+from urllib.parse import parse_qs, urlsplit
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # The tool is the release binary that `cargo build --release` leaves in the
@@ -42,7 +44,7 @@ def stamp(delta=0):
 def issue(n, cve, attr, constraints, snapshot, title="Example issue", created=-2):
     return {
         "code": f"NIXPKGS-2026-{n:04d}", "title": title, "status": "A", "created_at": stamp(created),
-        "github_issue": {"number": 1000 + n, "state": ["OPENED"], "closed_by": []},
+        "github_issue": {"number": 1000 + n, "state": "ISSUE_OPENED", "closed_by": []},
         "suggestions": [{
             "cve_id": cve, "title": title,
             "metrics": [{"base_score": 9.8, "base_severity": "CRITICAL", "vector_string": "CVSS:3.1/AV:N/AC:L"}],
@@ -104,8 +106,14 @@ class Env:
         with open(os.path.join(self.fx, name), "w", encoding="utf-8") as f:
             json.dump(obj, f)
 
+    def tracker(self, issues, server=NOW):
+        # A write models a batch of edits unless an issue gives its own time.
+        self.put("tracker.json", [dict({"updated_at": stamp()}, **it) for it in issues])
+        with open(os.path.join(self.fx, "tracker.date"), "w") as f:
+            f.write(format_datetime(server, usegmt=True))
+
     def write(self):
-        self.put("tracker-p1.json", {"count": len(self.issues), "results": self.issues})
+        self.tracker(self.issues)
         self.put("kev.json", {"dateReleased": stamp(), "count": len(self.kev), "vulnerabilities": self.kev})
         rows = [f"#model_version:v1,score_date:{stamp()}", "cve,epss,percentile"]
         rows += [f"CVE-2026-000{i},0.00100,0.10000" for i in range(1, 4)]
@@ -189,6 +197,7 @@ def t_baseline(e):
     foo = e.find("foo")
     assert foo["level"] == "critical" and foo["type"] == "exploited", foo["level"]
     assert foo["id"] == "SQ-0001" and "SQ-0001 · CRIT · foo" in e.run("show", "1").stdout, "a bare number finds the finding"
+    assert ": open; this does not mean it is fixed" in e.run("show", "1").stdout, "the tracker sends the GitHub state as one word"
     assert e.find("bar")["level"] == "info"
     ssh = e.find("openssh")
     assert ssh["level"] == "info" and ssh["confidence"] == "version-unknown", "'through 10.6' vs 10.6p1 must be unknown, not unaffected"
@@ -400,6 +409,13 @@ def t_failing_checks_are_retried_less_and_less_often(e):
     assert e.status().get("last_success") and "incomplete_runs" not in e.status(), e.status().get("incomplete_runs")
 
 
+# `namematch::REDUCTION`: a copy of another reduction is downloaded again
+# as a first download is. A bump there fails t_catching_up_is_retried_at_
+# the_usual_pace until it is made here too (the scenarios run without the
+# sources in the Nix build).
+NVD_REDUCTION = 2
+
+
 def t_catching_up_is_retried_at_the_usual_pace(e):
     # The name match is a week old and its scan fails (no NVD here): the
     # check is not full, but no source failed. It is catching up, and keeps
@@ -418,7 +434,7 @@ def t_catching_up_is_retried_at_the_usual_pace(e):
     # every tick asked the tracker, KEV and EPSS again.
     os.makedirs(os.path.join(e.root, "cache", "nvd"), exist_ok=True)
     with open(os.path.join(e.root, "cache", "nvd", "state.json"), "w") as fh:
-        json.dump({"full_at": stamp(-10)}, fh)
+        json.dump({"full_at": stamp(-10), "reduction": NVD_REDUCTION}, fh)
     tick(10)
     assert e.status().get("incomplete_runs") == 1, e.status().get("incomplete_runs")
     for h, runs in ((11.5, False), (12.5, True), (15.5, False), (16.6, True)):
@@ -442,7 +458,7 @@ def t_broken_issue_cache_closes_nothing(e):
     e.check()
     with open(os.path.join(e.state, "issues.json"), "w") as f:
         f.write('{"issues": {')
-    with open(os.path.join(e.fx, "tracker-p1.json"), "w") as f:
+    with open(os.path.join(e.fx, "tracker.json"), "w") as f:
         f.write("garbage")
     e.clear_calls()
     e.check()
@@ -661,10 +677,30 @@ def t_broken_settings_do_not_hold_back_what_was_found(e):
 
 
 def t_one_bad_channel_does_not_cost_the_others(e):
+    """A channel of the settings that does not exist costs that channel
+    only, but the run is no full check (the owner's choice)
+    and says so at the top of the status, the brief and the report, also
+    while the last full check is recent."""
+    e.check()
+    full = e.status()["last_success"]
+    assert full, "the starting point: a full check"
     e.put("config.json", {"channels": {"aaa": "nixos-typo", "stable": "nixos-26.05"}})
     e.check()
     st = e.status()
     assert st["sources"]["channel index"]["ok"] is False and "aaa" in st["sources"]["channel index"]["error"]
+    assert st["last_success"] == full and st["sources_failed"] is True, "a channel that does not exist is no full check"
+    warning = "WARNING: at the last check, channel index could not be read: aaa: there is no channel nixos-typo: check its name in the settings. No check is full"
+    assert warning in e.run("status").stdout, e.run("status").stdout
+    assert warning in e.run("brief").stdout, e.run("brief").stdout
+    e.run("html")
+    with open(os.path.join(e.state, "report.html"), encoding="utf-8") as fh:
+        data = json.loads(re.search(r'<script type="application/json" id="data">(.*?)</script>', fh.read(), re.S).group(1))
+    row = next(s for s in data["sources"] if s["name"] == "channel index")
+    assert row["fix_in_settings"] is True and row["needed"] is True, row
+    e.put("config.json", {"channels": {"stable": "nixos-26.05"}})
+    e.check()
+    assert e.status()["sources_failed"] is False and e.status()["sources"]["channel index"]["ok"] is True, "fixed: full again"
+    assert "could not be read" not in e.run("status").stdout, "the warning goes with the fault"
     assert st["sources"]["name check"]["ok"] is True, "the channel that could be read is used"
     assert "stable" in e.find("foo")["fix"]
     with open(os.path.join(e.root, "cache", "pkgindex.json"), encoding="utf-8") as f:
@@ -761,7 +797,17 @@ def t_channel_detection(e):
     assert "no channel to check" in e.status()["sources"]["channel index"]["error"], "digits in the middle of a label are not a release"
     e.check(extra={"SEQNIX_TEST_NIXOS_VERSION": "27.05.20261101.abcdef0"})
     err = e.status()["sources"]["channel index"]["error"]
-    assert "nixos-27.05" in err and "guessed" in err, err
+    assert "nixos-27.05" in err and "guessed" in err and "in the settings" in err, err
+    assert "could not be read" in e.run("status").stdout, "a channel that does not exist waits for the settings"
+    # A guessed channel whose server is down is no reason to change the
+    # settings: no warning that says so, the next check may be full.
+    e.put("pkg-nixos-25.11.json", packages())
+    with open(os.path.join(e.fx, "pkg-nixos-25.11.json.status"), "w") as f:
+        f.write("503")
+    e.check(extra={"SEQNIX_TEST_NIXOS_VERSION": "25.11.1234.abcdef0"})
+    err = e.status()["sources"]["channel index"]["error"]
+    assert "503" in err and "guessed" in err and "in the settings" not in err, err
+    assert "could not be read" not in e.run("status").stdout, "a server that is down is not the settings' fault"
 
 
 def t_closed_is_the_same_word_everywhere(e):
@@ -774,10 +820,20 @@ def t_closed_is_the_same_word_everywhere(e):
     assert "State: closed" in e.run("show", e.find("foo")["id"]).stdout
 
 
-def t_backdoor_is_critical_without_kev(e):
+def t_backdoor_is_critical_without_kev_only_when_confirmed(e):
+    """The built-in words alone confirm nothing (the owner's rule:
+    they miss real compromised releases and fire on ordinary
+    sentences): without a classifier the finding is 'not confirmed' at
+    high and still told. A confident yes of the classifier pages."""
     e.issues.append(issue(4, "CVE-2026-0004", "bar", ["==1.0"], "1.0", title="Malicious code was added to the bar release tarball (backdoor)"))
     e.issues[-1]["suggestions"][0]["description"] = "A backdoor in bar 1.0."
     e.write()
+    e.check()
+    hits = [f for f in e.findings() if f["pname"] == "bar" and f["type"].startswith("malicious")]
+    assert hits and hits[0]["type"] == "malicious-unconfirmed" and hits[0]["level"] == "high", "the pattern alone is no confirmation"
+    assert any("CVE-2026-0004 (possible malicious code)" in c for c in e.calls()), "not confirmed is still told"
+    e.clear_calls()
+    classifier(e, rules=[("bar release tarball", 0.97)])
     e.check()
     hits = [f for f in e.findings() if f["pname"] == "bar" and f["type"] == "malicious"]
     assert hits and hits[0]["level"] == "critical", "a compromised release must not wait for KEV"
@@ -828,7 +884,8 @@ def wording_issues(e):
 def t_classifier_decides_the_wording(e):
     wording_issues(e)
     e.check()
-    assert e.find("bar")["level"] == "critical", "the starting point: the pattern alone pages for an ordinary sentence"
+    bar = e.find("bar")
+    assert bar["level"] == "high" and bar["type"] == "malicious-unconfirmed", "the starting point: the pattern alone takes an ordinary sentence for 'not confirmed'"
     e.clear_calls()
     classifier(e, rules=[("upstream tarballs of curl", 0.97), ("plant a backdoor on the host", 0.03)])
     r = e.check()
@@ -1041,12 +1098,12 @@ def t_broken_settings_do_not_switch_the_classifier_off(e):
     assert row["ok"] is False and "settings cannot be read" in row["error"], "the row must not go on saying 'asked today'"
     e.put("config.json", {"channels": {"stable": "nixos-26.05"}})
     e.check()
-    assert e.find("bar")["level"] == "critical" and "wording check" not in e.status()["sources"], "switched off on purpose is off"
+    assert e.find("bar")["level"] == "high" and e.find("bar")["type"] == "malicious-unconfirmed" and "wording check" not in e.status()["sources"], "switched off on purpose is off: the pattern alone, not confirmed"
     assert wording_file(e)["on"] is False
     with open(os.path.join(e.fx, "config.json"), "w") as f:
         f.write("{broken")
     e.check()
-    assert e.find("bar")["level"] == "critical" and "wording check" not in e.status()["sources"], "and stays off when the settings break later"
+    assert e.find("bar")["level"] == "high" and "wording check" not in e.status()["sources"], "and stays off when the settings break later"
     # On again, then both the settings and the stored answers become unreadable.
     classifier(e, rules=[("upstream tarballs of curl", 0.97), ("plant a backdoor on the host", 0.03)])
     e.check()
@@ -1104,7 +1161,7 @@ def t_classifier_answers_survive_a_tracker_copy_that_is_not_whole(e):
     assert len(wording_file(e)["answers"]) == 2
     with open(os.path.join(e.state, "issues.json"), "w") as f:
         f.write('{"issues": {')
-    with open(os.path.join(e.fx, "tracker-p1.json"), "w") as f:
+    with open(os.path.join(e.fx, "tracker.json"), "w") as f:
         f.write("garbage")
     e.check()
     assert len(wording_file(e)["answers"]) == 2, "no tracker copy is not 'these texts are gone'"
@@ -1245,7 +1302,7 @@ def t_backdoor_wording_is_judged_from_the_stored_text(e):
     e.write()
     e.check()
     for pname in ("bar", "curl"):
-        assert [f for f in e.findings() if f["pname"] == pname and f["type"] == "malicious"], pname
+        assert [f for f in e.findings() if f["pname"] == pname and f["type"] == "malicious-unconfirmed"], pname
     with open(os.path.join(e.state, "issues.json"), encoding="utf-8") as f:
         sugs = [s for it in json.load(f)["issues"].values() for s in it["sug"]]
     assert all("desc" in s and "mal" not in s for s in sugs), "the copy keeps the text, the verdict is made when matching"
@@ -1267,10 +1324,21 @@ def t_copy_from_before_the_text_was_kept_still_counts(e):
             s["mal"] = s["cve"] == "CVE-2026-0002"
     with open(path, "w", encoding="utf-8") as f:
         json.dump(cache, f)
-    with open(os.path.join(e.fx, "tracker-p1.json"), "w") as f:
+    with open(os.path.join(e.fx, "tracker.json"), "w") as f:
         f.write("garbage")  # so the copy is what gets matched, not a fresh page
     e.check()
-    assert e.find("bar")["type"] == "malicious", "the answer stored with an old record is not thrown away"
+    assert e.find("bar")["type"] == "malicious-unconfirmed", "the answer stored with an old record is not thrown away, and it confirms nothing"
+
+
+def t_kev_cwe_of_planted_code_is_malicious_without_a_classifier(e):
+    """KEV marks planted code by its CWE (CWE-506 and its kind): that is
+    data, not wording, so it is confirmed without any classifier."""
+    e.kev[0]["cwes"] = ["CWE-506"]
+    e.write()
+    e.check()
+    foo = e.find("foo")
+    assert foo["level"] == "critical" and foo["type"] == "malicious", (foo["level"], foo["type"])
+    assert "What to do: this version carries malicious code" in e.run("show", foo["id"]).stdout
 
 
 def t_malicious_names_the_finding_that_is_also_in_kev(e):
@@ -1279,8 +1347,12 @@ def t_malicious_names_the_finding_that_is_also_in_kev(e):
     e.write()
     e.check()
     foo = e.find("foo")
+    assert foo["level"] == "critical" and foo["type"] == "exploited", "an exploited one keeps its own name while the wording is not confirmed"
+    classifier(e, rules=[("foo release tarball", 0.97)])
+    e.check()
+    foo = e.find("foo")
     assert foo["level"] == "critical" and foo["type"] == "malicious", foo["type"]
-    assert any("(malicious code)" in c for c in e.calls())
+    assert "What to do: this version carries malicious code" in e.run("show", foo["id"]).stdout, "the advice follows the confirmed wording"
 
 
 def t_insecure_mark_survives_a_channel_bump(e):
@@ -1684,8 +1756,12 @@ if args[:2] == ["-q", "--graph"]:
     print("digraph G {")
     for top in args[2:]:
         print(f'"{base(top)}" [label = "x", shape = box];')
+        if not top.endswith("-system-path"):
+            continue  # a unit holder: its edges come from "edges"
         for prog in cfg["programs"]:
             print(f'"{base(prog)}" -> "{base(top)}" [color = "red"];')
+    for a, b in cfg.get("edges", []):
+        print(f'"{a}" -> "{b}" [color = "black"];')
     for path, progs in cfg["closure"].items():
         for prog in progs:
             print(f'"{base(path)}" -> "{base(prog)}" [color = "black"];')
@@ -1700,10 +1776,11 @@ else:
     return {"USERS_JSON": os.path.join(e.root, "users.json"), "SEQNIX_NIX_STORE": stub}
 
 
-def put_users(e, closure, fail=False, garbage=False):
+def put_users(e, closure, fail=False, garbage=False, edges=()):
+    """`edges`: more references, (path, the path that refers to it), as store names."""
     progs = {p: store(p + "-1.0", 20 + i) for i, p in enumerate(["prog-a", "prog-b", "prog-c"])}
     with open(os.path.join(e.root, "users.json"), "w") as f:
-        json.dump({"fail": fail, "garbage": garbage, "programs": list(progs.values()),
+        json.dump({"fail": fail, "garbage": garbage, "programs": list(progs.values()), "edges": list(edges),
                    "closure": {store(k, n): [progs[p] for p in v] for (k, n), v in closure.items()}}, f)
 
 
@@ -1763,6 +1840,86 @@ def t_users_are_per_version_and_follow_the_system(e):
     assert [l[0] for l in data["help"]["levels"]] == ["critical", "high", "watch", "info"], data["help"]
     assert all(len(l) == 3 and l[2] for l in data["help"]["levels"]), data["help"]
 
+def t_services_that_pull_a_version_in_are_named(e):
+    """A version that only a service pulls in names the service (a NixOS
+    unit, a home-manager unit, a package whose own units the system links),
+    never "no direct users": open-webui ran the Brotli decoder of
+    brotlicffi as a system service, and the card said nothing used it. What
+    every unit refers to (the default PATH), a restart trigger and
+    home-manager's activation (it holds every program it installs) name no
+    service."""
+    env = users_world(e)
+    e.inventory += [store("system-units", 3), store("home-manager-files", 4)]
+    e.write()
+    b = lambda name, n=0: os.path.basename(store(name, n))
+    edges = []
+    for i in range(10):
+        edges += [(b(f"unit-d{i}.service", 5), b("system-units", 3)),
+                  (b(f"daemon{i}-1.0", 6), b(f"unit-d{i}.service", 5)),
+                  (b("coreutils-9.11", 7), b(f"unit-d{i}.service", 5))]
+    edges += [
+        # foo 1.2.0 runs in the web app's Python, through the unit's script.
+        (b("unit-webapp.service", 5), b("system-units", 3)),
+        (b("unit-script-webapp-start", 8), b("unit-webapp.service", 5)),
+        (b("webapp-2.0", 9), b("unit-script-webapp-start", 8)),
+        (b("pyenv-3.13", 10), b("webapp-2.0", 9)),
+        (b("foo-1.2.0", 1), b("pyenv-3.13", 10)),
+        (b("foo-1.2.0", 1), b("coreutils-9.11", 7)),
+        # coreutils ships units of its own too (as systemd does): still common.
+        (b("coreutils-9.11", 7), b("system-units", 3)),
+        # foo 1.2.1: a trigger, home-manager's activation, a home-manager
+        # unit, a home-manager file that is no unit and a package with units
+        # of its own.
+        (b("X-Restart-Triggers-d3", 11), b("unit-d3.service", 5)),
+        (b("foo-1.2.1", 2), b("X-Restart-Triggers-d3", 11)),
+        (b("unit-home-manager-me.service", 5), b("system-units", 3)),
+        (b("home-manager-generation", 12), b("unit-home-manager-me.service", 5)),
+        (b("system-path"), b("home-manager-generation", 12)),
+        (b("foo-1.2.1", 2), b("home-manager-generation", 12)),
+        (b("syncer.service", 13), b("home-manager-files", 4)),
+        (b("syncer-0.5", 14), b("syncer.service", 13)),
+        (b("foo-1.2.1", 2), b("syncer-0.5", 14)),
+        (b("hm_dbus1services.service", 15), b("home-manager-files", 4)),
+        (b("foo-1.2.1", 2), b("hm_dbus1services.service", 15)),
+        (b("upowerish-1.0", 16), b("system-units", 3)),
+        (b("foo-1.2.1", 2), b("upowerish-1.0", 16)),
+        # The man pages of what is installed, which a service indexes: a
+        # view of the installed packages, not what the service runs.
+        (b("unit-mandb.service", 5), b("system-units", 3)),
+        (b("man-paths", 18), b("unit-mandb.service", 5)),
+        (b("foo-1.2.1", 2), b("tool3-1.0", 19)),
+    ]
+    for i in range(20):
+        edges += [(b(f"tool{i}-1.0", 19), b("system-path")), (b(f"tool{i}-1.0", 19), b("man-paths", 18))]
+    put_users(e, {("foo-1.2.0", 1): [], ("foo-1.2.1", 2): ["prog-b"]}, edges=edges)
+    e.check(extra=env)
+    f = e.find("foo")
+    assert f["version_services"] == {"foo 1.2.0": ["webapp.service"], "foo 1.2.1": ["syncer.service", "upowerish"]}, \
+        f.get("version_services")
+    assert f["version_users"] == {"foo 1.2.0": [], "foo 1.2.1": ["prog-b", "tool3"]}, f.get("version_users")
+    assert f["users"] == [] and f["services"] == ["webapp.service"], (f["users"], f["services"])
+    assert stub_calls(e) == 1, ("the services come from the same one graph", stub_calls(e))
+    out = e.run("show", f["id"], extra=env).stdout
+    assert "Used by: the background service webapp.service\n" in out, out
+    # The page draws the services beside the programs.
+    e.run("html", extra=env)
+    with open(os.path.join(e.state, "report.html"), encoding="utf-8") as fh:
+        html = fh.read()
+    data = json.loads(re.search(r'<script type="application/json" id="data">(.*?)</script>', html, re.S).group(1))
+    card = next(x for x in data["findings"] if x["id"] == f["id"])
+    rows = {r["version"]: (r["users"], r["services"]) for r in card["versions"]}
+    assert rows == {"1.2.0": ([], ["webapp.service"]), "1.2.1": (["prog-b", "tool3"], ["syncer.service", "upowerish"])}, rows
+    # No service: the card says so in the new words.
+    put_users(e, {("foo-1.2.0", 1): [], ("foo-1.2.1", 2): []})
+    e.inventory.append(store("user-units", 17))
+    e.write()
+    e.check(extra=env)
+    f = e.find("foo")
+    assert f["services"] == [], f["services"]
+    out = e.run("show", f["id"], extra=env).stdout
+    assert "Used by: no program or background service found that uses it\n" in out, out
+
+
 def t_users_from_output_that_is_no_graph_are_no_answer(e):
     """nix-store answers, but not with a graph of the top-level sets: that
     is "could not say" (null, no basis, asked again), never "no program uses it"."""
@@ -1787,7 +1944,11 @@ def t_report_groups_by_what_to_do(e):
     e.issues.append(issue(4, "CVE-2026-0004", "bar", ["==1.0"], "1.0", title="Malicious code was added to the bar release tarball (backdoor)"))
     e.issues[-1]["suggestions"][0]["description"] = "A backdoor in bar 1.0."
     e.write()
-    e.put("config.json", {"channels": {"main": "nixos-26.05"}, "hints": {"update": "UPDATE-HINT", "kernel": "KERNEL-HINT"}})
+    classifier(e, rules=[("bar release tarball", 0.97)])
+    with open(os.path.join(e.fx, "config.json"), encoding="utf-8") as fh:
+        cfg = json.load(fh)
+    cfg.update(channels={"main": "nixos-26.05"}, hints={"update": "UPDATE-HINT", "kernel": "KERNEL-HINT"})
+    e.put("config.json", cfg)
     e.check()
     e.check(kernel="6.18.30")
     e.run("html")
@@ -1819,6 +1980,30 @@ def t_report_groups_by_what_to_do(e):
     assert by["foo"]["action"] == "update" and by["foo"]["what"] == "UPDATE-HINT", by["foo"]
     assert by["linux"]["action"] == "kernel" and by["linux"]["what"] == "KERNEL-HINT", by["linux"]
     assert by["bar"]["action"].startswith("malicious-"), f"a malicious version is not something to check by hand: {by['bar']['action']}"
+
+
+def t_report_opens_with_the_levels_of_the_settings(e):
+    """report_levels chooses the levels the page opens with, in ids; without
+    it they are critical, high and medium, and settings that cannot be read
+    open the page as without it. The findings on the page are the same."""
+    e.write()
+    e.put("config.json", {"channels": {"main": "nixos-26.05"}})
+    e.check()
+
+    def page():
+        e.run("html")
+        with open(os.path.join(e.state, "report.html"), encoding="utf-8") as fh:
+            return json.loads(re.search(r'<script type="application/json" id="data">(.*?)</script>', fh.read(), re.S).group(1))
+
+    plain = page()
+    assert plain["levels_shown"] == ["critical", "high", "watch"], plain["levels_shown"]
+    e.put("config.json", {"channels": {"main": "nixos-26.05"}, "report_levels": ["high", "critical", "high"]})
+    chosen = page()
+    assert sorted(chosen["levels_shown"]) == ["critical", "high"], chosen["levels_shown"]
+    assert [f["id"] for f in chosen["findings"]] == [f["id"] for f in plain["findings"]], "only how the page opens changes"
+    e.put("config.json", {"channels": {"main": "nixos-26.05"}, "report_levels": []})
+    broken = page()
+    assert broken["levels_shown"] == ["critical", "high", "watch"], broken["levels_shown"]
 
 
 def t_report_keeps_used_by_of_an_older_history(e):
@@ -2412,6 +2597,118 @@ def t_nvd_raises_a_kev_entry_of_one_package_only_by_its_exact_name(e):
     assert "NVD lists as affected: git before 4.0.1" in e.run("show", git["id"]).stdout
 
 
+def nvd_on(record, *systems, operator="AND", target_sw="*"):
+    """`record` with its configuration made an AND of its products and a
+    choice of `systems` (CPEs that are not vulnerable), and its products'
+    target software set."""
+    conf = record["cve"]["configurations"][0]
+    for m in conf["nodes"][0]["cpeMatch"]:
+        f = m["criteria"].split(":")
+        f[10] = target_sw
+        m["criteria"] = ":".join(f)
+    if systems:
+        conf["operator"] = operator
+        conf["nodes"].append({"operator": "OR", "negate": False, "cpeMatch": [
+            {"vulnerable": False, "criteria": f"cpe:2.3:o:{s}:*:*:*:*:*:*:*:*"} for s in systems]})
+    return record
+
+
+def nvd_or(first, *more):
+    """One record whose configurations are those of all the records given."""
+    for r in more:
+        first["cve"]["configurations"] += r["cve"]["configurations"]
+    return first
+
+
+def t_nvd_counts_a_record_only_where_it_applies(e):
+    """A configuration of the NVD may name the systems its product is
+    vulnerable on. The OpenSSH record of 2026 was "on Alpine Linux" (musl
+    without PAM) and made a KEV entry critical on a NixOS machine. Only a
+    product with no condition, or with the plain Linux kernel among its
+    systems, raises; a branch about other systems alone (Windows, Android)
+    is no name match either; anything else stays a lead to check."""
+    nvd_installed(e, [("baz", "baz-1.5"), ("qux", "qux-1.5"), ("lin", "lin-1.5")])
+    e.issues += [issue(21, "CVE-2026-0021", "baz", [], "1.5"), issue(22, "CVE-2026-0022", "qux", [], "1.5"),
+                 issue(23, "CVE-2026-0023", "lin", [], "1.5")]
+    e.kev += [kev_entry(c, "Example", p, f"Example {p} Vulnerability", added=0)
+              for c, p in (("CVE-2026-0021", "Baz"), ("CVE-2026-0022", "Qux"), ("CVE-2026-0023", "Lin"))]
+    e.kev.append(kev_entry("CVE-2026-0008", "OpenBSD", "OpenSSH", "OpenSSH Example", added=0))
+    env = nvd_world(e, [
+        # openssh 10.6p1 on Alpine Linux only: a distribution is not known
+        # to hold here or not.
+        nvd_on(nvd_rec("CVE-2026-0008", "openssh", version="10.6", update="p1"), "alpinelinux:alpine_linux"),
+        # baz: before 1.0 anywhere, before 2.0 on Windows only. 1.5 is
+        # covered by the Windows branch alone, never by mixing the branches.
+        nvd_or(nvd_rec("CVE-2026-0021", "baz", end_excl="1.0"),
+               nvd_on(nvd_rec("CVE-2026-0021", "baz", end_excl="2.0"), "microsoft:windows")),
+        # qux: on Android, by the CPE's target software.
+        nvd_on(nvd_rec("CVE-2026-0022", "qux", end_excl="2.0"), target_sw="android"),
+        # lin: on Windows, Linux or macOS: Linux is one of them.
+        nvd_on(nvd_rec("CVE-2026-0023", "lin", end_excl="2.0"), "microsoft:windows", "linux:linux_kernel", "apple:macos"),
+        # foo 1.2.0 (the scan's derivation): one record on Android, one on
+        # Alpine Linux.
+        nvd_on(nvd_rec("CVE-2026-0031", "foo", end_excl="2.0"), target_sw="android"),
+        nvd_on(nvd_rec("CVE-2026-0032", "foo", end_excl="2.0"), "alpinelinux:alpine_linux"),
+    ])
+    e.write()
+    r = e.run("check", "--name-match", "now", "--quiet", extra=env)
+    assert r.returncode == 0, r.stderr
+    ssh = next(f for f in e.findings() if f["key"] == "K:CVE-2026-0008")
+    assert ssh["level"] == "high" and ssh["confidence"] == "manual", ("a condition proves nothing", ssh["level"], ssh["confidence"])
+    assert "NVD lists as affected: openssh 10.6-p1, under conditions" in e.run("show", ssh["id"]).stdout
+    baz = e.find("baz")
+    assert baz["confidence"] == "version-unknown", ("only the Windows branch covers 1.5", baz["confidence"])
+    assert "baz before 2.0, on other systems only" in e.run("show", baz["id"]).stdout
+    assert e.find("qux")["confidence"] == "version-unknown", "Android only"
+    lin = e.find("lin")
+    assert lin["confidence"] == "nvd-range" and lin["level"] == "critical", (lin["confidence"], lin["level"])
+    with open(os.path.join(e.state, "namematch.json"), encoding="utf-8") as fh:
+        scan = fh.read()
+    assert "CVE-2026-0031" not in scan, "a record about Android is no name match"
+    assert "CVE-2026-0032" in scan, "a condition the scan cannot judge stays a lead"
+
+
+def t_nvd_ranges_kept_without_places_raise_nothing(e):
+    """Ranges kept by a build before places were kept say nothing of where
+    they apply: while the NVD copy is not there (fetched again for its new
+    reduction), they raise nothing, and the row says it could not look."""
+    nvd_installed(e, [("baz", "baz-1.5")])
+    e.issues.append(issue(6, "CVE-2026-0006", "baz", [], "1.5"))
+    e.kev.append(kev_entry("CVE-2026-0006", "Example", "Baz", "Example Baz Vulnerability", added=0))
+    e.write()
+    os.makedirs(e.state, exist_ok=True)
+    with open(os.path.join(e.state, "nvdranges.txt"), "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"saved": stamp(-1), "covered": stamp(-1)[:10]}) + "\n")
+        fh.write(json.dumps(["CVE-2026-0006", "", None, [["baz", "<", "<2.0"]]]) + "\n")
+    e.check()
+    baz = e.find("baz")
+    assert baz["confidence"] == "version-unknown" and baz["level"] != "critical", (baz["confidence"], baz["level"])
+    row = e.status()["sources"]["NVD ranges"]
+    assert row["ok"] is False, row
+
+
+def t_nvd_copy_of_another_reduction_is_fetched_at_once(e):
+    """A copy made by a reduction other than this build's (a field it did
+    not keep, such as where a record applies) is downloaded again at the
+    next check, not when the scan is next due days later: until then the
+    ranges cannot raise anything. Meanwhile the check is catching up, not
+    failing."""
+    env = nvd_world(e, [nvd_rec("CVE-2026-0006", "baz", end_excl="2.0")])
+    e.write()
+    assert e.run("check", "--name-match", "now", "--quiet", extra=env).returncode == 0
+    state_file = os.path.join(e.root, "cache", "nvd", "state.json")
+    with open(state_file, encoding="utf-8") as fh:
+        st = json.load(fh)
+    current = st["reduction"]
+    st["reduction"] = current - 1
+    with open(state_file, "w", encoding="utf-8") as fh:
+        json.dump(st, fh)
+    r = e.run("check", "--name-match", "auto", "--quiet", extra=env)
+    assert r.returncode == 0, r.stderr
+    with open(state_file, encoding="utf-8") as fh:
+        assert json.load(fh)["reduction"] == current, "the scan was due at once and fetched the copy again"
+
+
 def t_long_record_run_says_how_far_it_is(e):
     # 150 records in a row once printed nothing for minutes, and the check
     # was taken for hung and stopped by hand. Records are asked for by the
@@ -2575,6 +2872,24 @@ def t_cve_record_never_lowers_the_tracker_and_examples_stay_unknown(e):
     e.check()
     baz = e.find("baz")
     assert baz["state"] == "open" and baz["confidence"] == "version-unknown", baz
+
+
+def t_cve_record_for_other_systems_says_nothing_here(e):
+    """A CNA's entry that names only systems other than Linux in its
+    `platforms` (kubectl's `cp` on Windows, a macOS build of VeraCrypt) is
+    about those systems: it neither raises nor lowers a version here. With
+    Linux among its platforms it counts as before."""
+    windows = {"vendor": "Example", "product": "baz", "platforms": ["Windows"], "defaultStatus": "unaffected",
+               "versions": [{"status": "affected", "version": "1.10.0", "lessThan": "1.60.2", "versionType": "semver"}]}
+    baz_world(e, version="1.50.0", entries=[windows])
+    e.check()
+    baz = e.find("baz")
+    assert baz["confidence"] == "version-unknown" and baz["installed"][0]["verdict"] == "unknown", baz
+    e.put("cve-CVE-2026-0004.json", cve_record("CVE-2026-0004", [dict(windows, platforms=["Windows", "Linux"])]))
+    os.unlink(os.path.join(e.state, "cverecords.json"))
+    e.check()
+    baz = e.find("baz")
+    assert baz["confidence"] == "record-range" and baz["installed"][0]["verdict"] == "affected", baz
 
 
 def t_cve_record_requests_do_not_depend_on_what_is_installed(e):
@@ -3383,57 +3698,9 @@ def t_delay_moves_on_the_day(e):
     assert rel["delayed"]["release"] == R_NEW and rel["delayed"]["rows"] == [["foo", "1.2.1", "unaffected"]], rel["delayed"]
 
 
-def t_delay_keeps_its_release_a_week_unless_something_serious_is_open(e):
-    """The release N days old changes with almost every channel release, and
-    each change downloads its package list (about 10 MB). Like the newest
-    release's list, it is fetched again weekly, daily while a critical or
-    high finding is open: until then the release fetched before stays (it is
-    still N days old, only not the newest such)."""
-    delay_world(e)
-    e.check()
-    assert e.find("foo")["releases"]["stable"]["delayed"]["release"] == R_MID
-    r4 = "nixos-26.05.400.dddddddddddd"
-    # R_X was never a channel's newest here: taking it costs a download.
-    e.put(f"pkg-release-{R_X}.json", packages(foo="foo-1.2.1", linux_6_18="linux-6.18.40"))
-    e.put(f"pkg-release-{r4}.json", packages(foo="foo-1.2.2", linux_6_18="linux-6.18.40"))
-    release_list(e, [(R_OLD, 11), (R_MID, 6), (R_X, 4), (r4, 0.5)])
-    new_release(e, "nixos-26.05", r4)
-    stale_list(e)
-
-    def levels(level):
-        # What the last check left open decides (foo is critical here).
-        p = os.path.join(e.state, "findings.json")
-        with open(p, encoding="utf-8") as fh:
-            store = json.load(fh)
-        for f in store["findings"].values():
-            f["level"] = level if f["pname"] == "foo" else "info"
-        with open(p, "w") as fh:
-            json.dump(store, fh)
-    levels("info")
-    day = {"SEQNIX_TEST_NOW": stamp(1)}
-    e.check(extra=day)
-    assert e.find("foo")["releases"]["stable"]["delayed"]["release"] == R_MID, "nothing serious open: kept for a week"
-    # A high finding is open: the newer release is taken the day it turns 3 days old.
-    levels("high")
-    stale_list(e)
-    e.check(extra=day)
-    assert e.find("foo")["releases"]["stable"]["delayed"]["release"] == R_X, "with a high finding open it moves on the day"
-
-
-def t_strict_privacy_moves_the_wait_daily(e):
-    """With strict privacy the release N days old moves on the day a newer
-    one turns N days old, whatever is open: the downloads no longer tell
-    that something critical or high is open here."""
-    delay_world(e)
-    strict(e)
-    e.check()
-    assert e.find("foo")["releases"]["stable"]["delayed"]["release"] == R_MID
-    r4 = "nixos-26.05.400.dddddddddddd"
-    e.put(f"pkg-release-{R_X}.json", packages(foo="foo-1.2.1", linux_6_18="linux-6.18.40"))
-    e.put(f"pkg-release-{r4}.json", packages(foo="foo-1.2.2", linux_6_18="linux-6.18.40"))
-    release_list(e, [(R_OLD, 11), (R_MID, 6), (R_X, 4), (r4, 0.5)])
-    new_release(e, "nixos-26.05", r4)
-    stale_list(e)
+def calm(e):
+    """Nothing critical or high is open as the next check starts (the level
+    the last check left decides whether the wait must be exact)."""
     p = os.path.join(e.state, "findings.json")
     with open(p, encoding="utf-8") as fh:
         store = json.load(fh)
@@ -3441,37 +3708,130 @@ def t_strict_privacy_moves_the_wait_daily(e):
         f["level"] = "info"
     with open(p, "w") as fh:
         json.dump(store, fh)
-    e.check(extra={"SEQNIX_TEST_NOW": stamp(1)})
-    assert e.find("foo")["releases"]["stable"]["delayed"]["release"] == R_X, "nothing serious open, and it moves all the same"
 
 
-def t_delay_release_kept_for_a_week_then_moves(e):
+def t_delay_takes_a_release_at_hand_within_two_days(e):
+    """A release that was never a channel's newest here (the channel
+    released twice between two checks) is downloaded only when no release
+    at hand was published at most two days before it, or while something
+    critical or high is open: then the wait is the exact one."""
+    delay_world(e)
+    e.check()
+    assert e.find("foo")["releases"]["stable"]["delayed"]["release"] == R_MID
+    r4 = "nixos-26.05.400.dddddddddddd"
+    # R_X was never a channel's newest here: taking it costs a download.
+    e.put(f"pkg-release-{R_X}.json", packages(foo="foo-1.2.1", linux_6_18="linux-6.18.40"))
+    e.put(f"pkg-release-{r4}.json", packages(foo="foo-1.2.2", linux_6_18="linux-6.18.40"))
+    later = {"SEQNIX_TEST_NOW": stamp(1)}
+    # R_MID was published a day and a half before R_X: at hand, so taken.
+    release_list(e, [(R_OLD, 11), (R_MID, 5.5), (R_X, 4), (r4, 0.5)])
+    new_release(e, "nixos-26.05", r4)
+    stale_list(e)
+    calm(e)
+    e.check(extra=later)
+    assert e.find("foo")["releases"]["stable"]["delayed"]["release"] == R_MID, "at hand and close enough: no download"
+    assert not index_downloads(e, R_X)
+    # Something high is open: the exact release, downloaded.
+    calm(e)
+    p = os.path.join(e.state, "findings.json")
+    with open(p, encoding="utf-8") as fh:
+        store = json.load(fh)
+    for f in store["findings"].values():
+        if f["pname"] == "foo":
+            f["level"] = "high"
+    with open(p, "w") as fh:
+        json.dump(store, fh)
+    stale_list(e)
+    e.check(extra=later)
+    assert e.find("foo")["releases"]["stable"]["delayed"]["release"] == R_X, "with a high finding open it is the exact one"
+    assert len(index_downloads(e, R_X)) == 1
+
+
+def t_delay_downloads_when_the_release_at_hand_is_too_old(e):
+    """More than two days between the release at hand and the one N days
+    old: the exact one is downloaded, nothing serious open or not."""
     delay_world(e)
     e.check()
     e.put(f"pkg-release-{R_X}.json", packages(foo="foo-1.2.1", linux_6_18="linux-6.18.40"))
     r4 = "nixos-26.05.400.dddddddddddd"
-    # r4 is published 6 days from now: still too young at the checks below.
-    release_list(e, [(R_OLD, 11), (R_MID, 6), (R_X, 4), (r4, -6)])
+    e.put(f"pkg-release-{r4}.json", packages(foo="foo-1.2.2", linux_6_18="linux-6.18.40"))
+    release_list(e, [(R_OLD, 11), (R_MID, 7.5), (R_X, 4), (r4, 0.5)])
     new_release(e, "nixos-26.05", r4)
-    for days, want in ((6.5, R_MID), (7.5, R_X)):
-        p = os.path.join(e.state, "findings.json")
-        with open(p, encoding="utf-8") as fh:
-            store = json.load(fh)
-        for f in store["findings"].values():
-            f["level"] = "info"
-        with open(p, "w") as fh:
-            json.dump(store, fh)
-        stale_list(e)
-        e.check(extra={"SEQNIX_TEST_NOW": stamp(days)})
-        got = e.find("foo")["releases"]["stable"]["delayed"]["release"]
-        assert got == want, (days, got)
+    stale_list(e)
+    calm(e)
+    e.check(extra={"SEQNIX_TEST_NOW": stamp(1)})
+    assert e.find("foo")["releases"]["stable"]["delayed"]["release"] == R_X, "R_MID is three and a half days older: too far"
+    assert len(index_downloads(e, R_X)) == 1
+
+
+def t_delay_keeps_what_the_channel_had_and_downloads_nothing_for_it(e):
+    """The channel releases daily and the checks follow it: each release is
+    downloaded once, when it is the newest, and its file is kept until the
+    wait takes it N days later. A release the checks never saw as the newest
+    is stood in for by the one before it. The files stay few."""
+    e.put("config.json", {"channels": {"stable": "nixos-26.05"}, "update_delay_days": 3})
+    names = [f"nixos-26.05.{500 + k}.{k:012x}" for k in range(12)]
+    for k, name in enumerate(names):
+        e.put(f"pkg-release-{name}.json", packages(foo=f"foo-1.{k}.0"))
+    skipped = names[5]
+    for k in range(12):
+        if k == 5:
+            continue  # no check that day: names[5] is never the newest here
+        now = stamp(k + 0.2)
+        release_list(e, [(n, -j) for j, n in enumerate(names[:k + 1])])
+        if k:
+            new_release(e, "nixos-26.05", names[k])
+            stale_list(e)
+            calm(e)
+        e.check(extra={"SEQNIX_TEST_NOW": now})
+        d = e.find("foo")["releases"]["stable"]["delayed"]
+        if k >= 3:
+            want = names[k - 3] if k - 3 != 5 else names[4]
+            assert d.get("release") == want, (k, d.get("release"), want)
+        assert len(index_files(e)) <= 7, (k, sorted(index_files(e)))
+    for k, name in enumerate(names):
+        got = index_downloads(e, name)
+        assert len(got) == (0 if name == skipped else 1), (name, got)
+
+
+def t_strict_privacy_wait_does_not_follow_what_is_open(e):
+    """With strict privacy the release N days old is chosen from the
+    channels alone: a release at hand within two days stands in whether or
+    not something critical or high is open, so the downloads do not tell."""
+    got = {}
+    for serious in (False, True):
+        env = e if not serious else Env()
+        try:
+            delay_world(env)
+            strict(env)
+            env.check()
+            r4 = "nixos-26.05.400.dddddddddddd"
+            env.put(f"pkg-release-{R_X}.json", packages(foo="foo-1.2.1", linux_6_18="linux-6.18.40"))
+            env.put(f"pkg-release-{r4}.json", packages(foo="foo-1.2.2", linux_6_18="linux-6.18.40"))
+            release_list(env, [(R_OLD, 11), (R_MID, 5.5), (R_X, 4), (r4, 0.5)])
+            new_release(env, "nixos-26.05", r4)
+            stale_list(env)
+            calm(env)
+            if serious:
+                p = os.path.join(env.state, "findings.json")
+                with open(p, encoding="utf-8") as fh:
+                    store = json.load(fh)
+                for f in store["findings"].values():
+                    f["level"] = "critical"
+                with open(p, "w") as fh:
+                    json.dump(store, fh)
+            env.check(extra={"SEQNIX_TEST_NOW": stamp(1)})
+            got[serious] = (env.find("foo")["releases"]["stable"]["delayed"]["release"], len(index_downloads(env, R_X)))
+        finally:
+            if env is not e:
+                env.close()
+    assert got[False] == got[True] == (R_MID, 0), got
 
 
 def t_delay_takes_a_release_at_hand_at_once(e):
-    """The week the release N days old is kept for saves downloads. A newer
-    candidate whose index is at hand (here the channel's newest release until
-    a moment ago) costs nothing: it is taken at once, nothing serious open or
-    not, and not downloaded again."""
+    """A newer candidate whose index is at hand (here the channel's newest
+    release until a moment ago) costs nothing: it is taken at once, nothing
+    serious open or not, and not downloaded again."""
     delay_world(e)
     e.check()
     assert e.find("foo")["releases"]["stable"]["delayed"]["release"] == R_MID
@@ -3968,179 +4328,217 @@ def t_json_with_too_many_values_is_refused(e):
     st = e.status()["sources"]["KEV"]
     assert st["ok"] is False and "larger than this tool reads" in st["error"], st
 
-def t_tracker_reads_old_issues_again(e):
-    """The list has no "changed since": an issue edited after the first
-    reading was never seen again. Each run reads a part of the window again
-    (up to 10 pages), and trouble there costs only that freshness."""
-    clock = [0.0]
 
-    def day(step=1.0):  # each run a day later: old issues are read again once a day
-        clock[0] += step
-        return {"SEQNIX_TEST_NOW": stamp(clock[0])}
+def tracker_copy(e):
+    with open(os.path.join(e.state, "issues.json"), encoding="utf-8") as f:
+        return json.load(f)
 
-    front = [issue(i, f"CVE-2026-{i:04d}", "bar", ["<2.0"], "1.0", created=-1) for i in range(10, 20)]
-    tail = issue(1, "CVE-2026-0001", "foo", ["<1.0"], "1.2.0", created=-3)
-    e.put("tracker-p1.json", {"count": 11, "results": front})
-    e.put("tracker-p2.json", {"count": 11, "results": [tail]})
-    e.check(extra=day())
-    assert "foo" not in [f["pname"] for f in e.findings()]
-    tail["suggestions"][0]["affected_products"][0]["version_constraints"] = [["affected", "<1.2.1"]]
-    e.put("tracker-p2.json", {"count": 11, "results": [tail]})
-    e.check(extra=day())
-    foo = e.find("foo")
-    assert foo["state"] == "open" and foo["level"] == "critical", "the edited old issue is read again"
+
+def tracker_run(e, today, *, days=90, ok=True):
+    """Return just this run's tracker requests, including failed ones."""
+    before = len(requests_of(e))
+    r = e.run("check", "--name-match", "skip", "--quiet", "--backfill-days", str(days),
+              extra={"SEQNIX_TEST_NOW": stamp(today)})
+    assert r.returncode == 0, r.stderr
     row = e.status()["sources"]["nixpkgs tracker"]
-    pages = int(re.search(r"pages requested: (\d+)", row["detail"]).group(1))
-    assert row["ok"] and pages <= 1 + 10, row
-    # Another run the same day (a retry after a failed source, a check by
-    # hand) reads no old page again: the 10 pages are meant for a day.
-    e.check(extra=day(0.1))
-    row = e.status()["sources"]["nixpkgs tracker"]
-    assert int(re.search(r"pages requested: (\d+)", row["detail"]).group(1)) == 1, row
-    # A page of the window that cannot be read now: the source still counts,
-    # the new issues were read.
-    e.put("tracker-p2.json", {"count": 11, "results": "x"})
-    e.check(extra=day())
-    row = e.status()["sources"]["nixpkgs tracker"]
-    assert row["ok"], ("reading old issues again is no reason for a failed source", row)
-    assert row["detail"].endswith("reading older issues again failed in the last run"), row["detail"]
-    for _ in range(2):
-        e.check(extra=day())
-    row = e.status()["sources"]["nixpkgs tracker"]
-    assert row["ok"] and row["detail"].endswith("failed in the last 3 runs"), row["detail"]
-    e.check(extra=day())  # the bad page is stepped over: the round goes on below it
-    row = e.status()["sources"]["nixpkgs tracker"]
-    assert row["ok"] and "failed" not in row["detail"], ("one bad page does not stop the rounds for good", row["detail"])
+    assert row["ok"] == ok, row
+    pages = []
+    for url in requests_of(e)[before:]:
+        if "tracker.security" in url:
+            q = parse_qs(urlsplit(url).query, keep_blank_values=True)
+            assert q["expand"] == ["suggestions"] and q["page_size"] == ["100"], url
+            pages.append((int(q["page"][0]), q.get("changed_since", [None])[0]))
+    return pages
+
+
+def tracker_batch(n, age=1):
+    return [{"code": f"NIXPKGS-2026-{10000 + i}", "created_at": stamp(-age - i / 1000)} for i in range(n)]
+
+
+def t_tracker_first_walk_and_lost_checkpoint(e):
+    e.issues.append(issue(4, "CVE-2026-0004", "curl", ["<9"], "8.0", created=-40))
+    e.tracker(e.issues)
+    assert tracker_run(e, 0, days=10) == [(1, None)]
+    assert e.issues[-1]["code"] not in tracker_copy(e)["issues"]
+    assert tracker_run(e, 0) == [(1, None)], "expanding the window needs its older issues"
+    assert e.issues[-1]["code"] in tracker_copy(e)["issues"]
+    cache = tracker_copy(e)
+    del cache["watermark"]["changed_since"]
+    with open(os.path.join(e.state, "issues.json"), "w") as f:
+        json.dump(cache, f)
+    assert tracker_run(e, 1) == [(1, None)], "the old format has no checkpoint"
+    with open(os.path.join(e.state, "issues.json"), "w") as f:
+        f.write("{")
+    assert tracker_run(e, 2) == [(1, None)], "a broken copy needs the whole window"
+
+
+def t_tracker_one_request_includes_new_and_changed_issues(e):
+    old = [dict(it, updated_at=stamp(-2)) for it in e.issues]
+    e.tracker(old)
+    tracker_run(e, 0)
+    since = stamp(-1 / 1440)
+    assert tracker_run(e, 0.1) == [(1, since)], "even an empty delta is a single successful page"
+    assert len(tracker_copy(e)["issues"]) == len(old)
+    # A recorded event at the inclusive boundary leaves updated_at alone.
+    old[0].update(event_at=since, github_issue={"state": "ISSUE_COMPLETED"})
+    old[1]["title"] = "not in the delta"
+    new = issue(4, "CVE-2026-0004", "curl", ["<9"], "8.0", created=0.2)
+    e.tracker([new] + old, NOW + timedelta(hours=6))
+    assert tracker_run(e, 0.25) == [(1, since)]
+    copy = tracker_copy(e)["issues"]
+    assert new["code"] in copy and copy[old[0]["code"]]["gh"]["state"] == "ISSUE_COMPLETED"
+    assert copy[old[1]["code"]]["title"] != old[1]["title"], "the fixture must apply changed_since"
+
+
+def t_tracker_checkpoint_uses_first_server_date(e):
+    e.tracker(tracker_batch(101), NOW - timedelta(hours=2))
+    with open(os.path.join(e.fx, "tracker-p2.date"), "w") as f:
+        f.write(format_datetime(NOW + timedelta(minutes=3), usegmt=True))
+    assert tracker_run(e, 0) == [(1, None), (2, None)]
+    since = stamp(-121 / 1440)
+    assert tracker_copy(e)["watermark"]["changed_since"] == since, "first server Date minus one minute"
+    with open(os.path.join(e.fx, "tracker.date"), "w") as f:
+        f.write("bad clock")
+    assert tracker_run(e, 1, ok=False) == [(1, since)]
+    assert tracker_copy(e)["watermark"]["changed_since"] == since, "no local fallback for a missing server clock"
+
+
+def t_tracker_ten_pages_resume_and_stop_at_the_window(e):
+    tracker_run(e, 0)
+    since = stamp(-1 / 1440)
+    batch = tracker_batch(3710)
+    # The edge is inclusive, even in a different time zone.
+    local = (NOW - timedelta(days=89)).astimezone(timezone(-timedelta(hours=3)))
+    edge = {"code": "NIXPKGS-2026-9001", "created_at": local.isoformat(timespec="seconds")}
+    outside = tracker_batch(200, age=90)
+    for n, it in enumerate(outside):
+        it["code"] = f"NIXPKGS-2026-{20000 + n}"
+    e.tracker(batch + [edge] + outside, NOW + timedelta(days=1))
+    # A later run reads the earlier run's last page again to find where it stopped.
+    for day, page in [(1, 1), (2, 10), (3, 19), (4, 28)]:
+        assert tracker_run(e, day, ok=False) == [(p, since) for p in range(page, page + 10)]
+        assert tracker_copy(e)["watermark"]["changed_since"] == since
+        assert not e.status()["sources_failed"], "reaching the page budget is regular catch-up"
+        # New arrivals push already read issues down. The next delta will see them.
+        e.tracker([dict(e.issues[0], created_at=stamp(1))] + batch + [edge] + outside, NOW + timedelta(days=day + 1))
+    assert tracker_run(e, 5) == [(37, since), (38, since)], "page 38 crosses the original window edge"
+    cache = tracker_copy(e)
+    assert cache["watermark"]["changed_since"] == stamp(1 - 1 / 1440), "use the first run's start"
+    assert all(it["code"] in cache["issues"] for it in batch + [edge]), "no gap at a page boundary"
+    assert not any(it["code"] in cache["issues"] for it in outside)
+
+
+def t_tracker_resumed_delta_rereads_where_it_stopped(e):
+    """Between runs a deletion above the page boundary and an older issue
+    edited below it keep the count, yet move a row onto the page already
+    read. The later run reads that page again."""
+    tracker_run(e, 0)
+    since = stamp(-1 / 1440)
+    batch = tracker_batch(1500)
+    e.tracker(batch, NOW + timedelta(days=1))
+    assert tracker_run(e, 1, ok=False) == [(p, since) for p in range(1, 11)]
+    edited = {"code": "NIXPKGS-2026-30000", "created_at": stamp(-3)}
+    e.tracker(batch[:5] + batch[6:] + [edited], NOW + timedelta(days=2))
+    assert tracker_run(e, 2) == [(p, since) for p in range(10, 16)]
+    copy = tracker_copy(e)
+    assert batch[1000]["code"] in copy["issues"], "the row that slid onto page 10 is read"
+    assert edited["code"] in copy["issues"] and copy["watermark"]["changed_since"] == stamp(1 - 1 / 1440)
+
+
+def t_tracker_resumed_delta_restarts_when_its_last_issue_is_gone(e):
+    tracker_run(e, 0)
+    since = stamp(-1 / 1440)
+    batch = tracker_batch(1500)
+    e.tracker(batch, NOW + timedelta(days=1))
+    assert tracker_run(e, 1, ok=False) == [(p, since) for p in range(1, 11)]
+    # The last issue the earlier run read is gone: no proof of continuity.
+    edited = {"code": "NIXPKGS-2026-30000", "created_at": stamp(-3)}
+    e.tracker(batch[:999] + batch[1000:] + [edited], NOW + timedelta(days=2))
+    assert tracker_run(e, 2, ok=False) == [(10, since), (11, since)]
+    assert tracker_copy(e)["watermark"]["changed_since"] == since
+    assert tracker_run(e, 3, ok=False) == [(p, since) for p in range(1, 11)], "start the delta again"
+
+
+def t_tracker_page_error_keeps_the_checkpoint(e):
+    tracker_run(e, 0)
+    since = stamp(-1 / 1440)
+    e.tracker(tracker_batch(250), NOW + timedelta(days=1))
+    path = os.path.join(e.fx, "tracker-p2.status")
+    with open(path, "w") as f:
+        f.write("429")
+    assert tracker_run(e, 1, ok=False) == [(1, since), (2, since)]
+    assert tracker_copy(e)["watermark"]["changed_since"] == since
+    assert e.status()["sources_failed"] and e.find("foo")["state"] == "open"
+    os.unlink(path)
+    e.tracker(tracker_batch(250), NOW + timedelta(days=2))
+    assert tracker_run(e, 2) == [(1, since), (2, since), (3, since)], "retry the failed page with the original filter"
+    assert tracker_copy(e)["watermark"]["changed_since"] == stamp(1 - 1 / 1440)
+
+
+def t_tracker_partial_rebuild_closes_nothing(e):
+    tracker_run(e, 0)
+    with open(os.path.join(e.state, "issues.json"), "w") as f:
+        f.write("{")
+    e.tracker(tracker_batch(2001))
+    for day, first in [(1, 1), (2, 11)]:
+        assert tracker_run(e, day, ok=False) == [(p, None) for p in range(first, first + 10)]
+        assert "changed_since" not in tracker_copy(e)["watermark"]
+        assert e.find("foo")["state"] == "open", "a saved partial walk is still partial"
+    assert tracker_run(e, 3) == [(21, None)]
+    assert len(tracker_copy(e)["issues"]) == 2001 and e.find("foo")["state"] == "resolved"
+
+
+def t_tracker_full_reconciliation(e):
+    archive = dict(e.issues[-1], created_at=stamp(-80))
+    e.tracker(e.issues[:2] + [archive])
+    tracker_run(e, 0)
+    # foo left, bar has lost its suggestions, the third issue has aged
+    # out of the window. Only a completed full walk can drop foo.
+    bar = dict(e.issues[1], suggestions=[], updated_at=stamp(-1))
+    head = dict(e.issues[0], code="NIXPKGS-2026-4000", created_at=stamp(29), suggestions=[])
+    e.tracker([head, bar], NOW + timedelta(days=29))
+    assert tracker_run(e, 29) == [(1, stamp(-1 / 1440))], "the default interval is 30 days"
     assert e.find("foo")["state"] == "open"
+    e.tracker([], NOW + timedelta(days=30))
+    assert tracker_run(e, 30, ok=False) == [(1, None)], "an empty full list is a source failure"
+    assert e.find("foo")["state"] == "open"
+    e.tracker([head] + tracker_batch(1000) + [bar], NOW + timedelta(days=30))
+    assert tracker_run(e, 30, ok=False) == [(p, None) for p in range(1, 11)]
+    assert e.issues[0]["code"] in tracker_copy(e)["issues"] and e.find("foo")["state"] == "open"
+    assert tracker_run(e, 31) == [(11, None)]
+    copy = tracker_copy(e)["issues"]
+    assert e.issues[0]["code"] not in copy and e.find("foo")["state"] == "resolved"
+    assert archive["code"] in copy and copy[bar["code"]]["sug"] and e.find("bar")["state"] == "open"
+    assert head["code"] in copy, "remember codes from every run of the full walk"
+    assert tracker_run(e, 32) == [(1, stamp(30 - 1 / 1440))]
 
 
-def t_tracker_reads_old_issues_again_page_by_page(e):
-    """Ten pages a run, on from where the last run stopped, and issues that
-    left the tracker (pages move up) make it read the pages it would skip."""
-    clock = [0.0]
-
-    def day(step=1.0):  # each run a day later: old issues are read again once a day
-        clock[0] += step
-        return {"SEQNIX_TEST_NOW": stamp(clock[0])}
-
-    def tracker(issues):
-        for f in os.listdir(e.fx):
-            if f.startswith("tracker-p"):
-                os.unlink(os.path.join(e.fx, f))
-        for n in range(0, len(issues), 10):
-            e.put(f"tracker-p{n // 10 + 1}.json", {"count": len(issues), "results": issues[n:n + 10]})
-
-    def pages():
-        row = e.status()["sources"]["nixpkgs tracker"]
-        assert row["ok"], row
-        return int(re.search(r"pages requested: (\d+)", row["detail"]).group(1))
-    many = [issue(100 + k, f"CVE-2026-{100 + k:04d}", "bar", ["<0.5"], "1.0", created=-(1 + k * 0.3)) for k in range(250)]
-    target, far = 125, 245  # pages 13 and 25
-    many[target] = issue(1, "CVE-2026-0001", "foo", ["<1.0"], "1.2.0", created=-(1 + target * 0.3))
-    many[far] = issue(2, "CVE-2026-0002", "curl", ["<8.0"], "8.23.0", created=-(1 + far * 0.3))
-    tracker(many)
-    e.check(extra=day())
-    assert "foo" not in [f["pname"] for f in e.findings()]
-    many[target]["suggestions"][0]["affected_products"][0]["version_constraints"] = [["affected", "<1.2.1"]]
-    many[far]["suggestions"][0]["affected_products"][0]["version_constraints"] = [["affected", "<8.24"]]
-    tracker(many)
-    e.check(extra=day())
-    assert pages() <= 11, pages()
-    assert "foo" not in [f["pname"] for f in e.findings()], "ten pages a run: page 13 is not reached yet"
-    del many[30:50]  # 20 issues of pages 4 and 5 leave the tracker: foo moves up to page 11
-    tracker(many)
-    e.check(extra=day())
-    assert pages() <= 11, pages()
-    foo = e.find("foo")
-    assert foo["state"] == "open", "the run goes on where the last one stopped and reads the page that moved up"
-    assert "curl" not in [f["pname"] for f in e.findings()]
-    e.check(extra=day())
-    assert pages() <= 11, pages()
-    assert e.find("curl")["state"] == "open", "the next run goes on down to the bottom of the window"
-
-def tracker_pages(e, issues):
-    """The tracker's list as pages of ten, nothing after them."""
-    for f in os.listdir(e.fx):
-        if f.startswith("tracker-p"):
-            os.unlink(os.path.join(e.fx, f))
-    for n in range(0, len(issues), 10):
-        e.put(f"tracker-p{n // 10 + 1}.json", {"count": len(issues), "results": issues[n:n + 10]})
+def t_tracker_shrinking_list_restarts_before_deleting(e):
+    tracker_run(e, 0)
+    e.put("config.json", {"channels": {"stable": "nixos-26.05"}, "tracker_reconcile_days": 1})
+    many = tracker_batch(1000) + e.issues
+    e.tracker(many, NOW + timedelta(days=1))
+    assert tracker_run(e, 1, ok=False) == [(p, None) for p in range(1, 11)]
+    # A deletion pushes foo from page 11 onto the already read page 10.
+    e.tracker(many[1:], NOW + timedelta(days=2))
+    assert tracker_run(e, 2, ok=False) == [(11, None)]
+    assert tracker_copy(e)["watermark"]["changed_since"] == stamp(-1 / 1440)
+    assert e.find("foo")["state"] == "open", "a page shift is no evidence of deletion"
+    assert tracker_run(e, 3, ok=False) == [(p, None) for p in range(1, 11)]
+    assert tracker_run(e, 4) == [(11, None)]
+    copy = tracker_copy(e)["issues"]
+    assert many[0]["code"] not in copy and e.issues[0]["code"] in copy
 
 
-def t_tracker_reads_again_past_a_bad_page_while_new_issues_come(e):
-    """A page of older issues that keeps failing while new issues push it
-    down a page a day: a good page read before it once reset the count of
-    failures, and the rounds never got past it."""
-    base = [issue(300 + k, f"CVE-2026-{300 + k:04d}", "bar", ["<0.5"], "1.0", created=-(5 + k * 0.5)) for k in range(100)]
-    base[70] = issue(1, "CVE-2026-0001", "foo", ["<1.0"], "1.2.0", created=-(5 + 70 * 0.5))
-    new = []
-    tracker_pages(e, base)
-    e.check()
-    base[70]["suggestions"][0]["affected_products"][0]["version_constraints"] = [["affected", "<1.2.1"]]
-    base[40] = "not an issue"
-    for run in range(2, 6):
-        new = [issue(600 + len(new) + k, f"CVE-2026-{600 + len(new) + k:04d}", "bar", ["<0.5"], "1.0",
-                     created=-(4.9 - (len(new) + k) * 0.01)) for k in range(15)][::-1] + new
-        tracker_pages(e, new + base)
-        e.check()
-        row = e.status()["sources"]["nixpkgs tracker"]
-        assert row["ok"], (run, row)
-        found = "foo" in [f["pname"] for f in e.findings()]
-        if run < 5:
-            assert not found and "failed" in row["detail"], (run, row["detail"])
-    assert found, "after three runs with trouble the bad page is stepped over"
-    assert "failed" not in row["detail"], row["detail"]
+def t_tracker_reconciliation_interval(e):
+    e.put("config.json", {"channels": {"stable": "nixos-26.05"}, "tracker_reconcile_days": 7})
+    tracker_run(e, 0)
+    e.tracker([dict(it, updated_at=stamp(-2), title="corrected cache") for it in e.issues])
+    assert tracker_run(e, 6) == [(1, stamp(-1 / 1440))]
+    assert tracker_copy(e)["issues"][e.issues[0]["code"]]["title"] != "corrected cache"
+    assert tracker_run(e, 7) == [(1, None)]
+    assert tracker_copy(e)["issues"][e.issues[0]["code"]]["title"] == "corrected cache"
 
-
-def t_tracker_reads_again_after_many_issues_left(e):
-    """Many issues gone from the tracker move the pages up by more than the
-    ten pages of a run: stepping back one page at a time spent them all and
-    kept nothing, run after run."""
-    clock = [0.0]
-
-    def day(step=1.0):  # each run a day later: old issues are read again once a day
-        clock[0] += step
-        return {"SEQNIX_TEST_NOW": stamp(clock[0])}
-
-    many = [issue(300 + k, f"CVE-2026-{300 + k:04d}", "bar", ["<0.5"], "1.0", created=-(1 + k * 0.3)) for k in range(250)]
-    many[240] = issue(1, "CVE-2026-0001", "foo", ["<1.0"], "1.2.0", created=-(1 + 240 * 0.3))
-    tracker_pages(e, many)
-    e.check(extra=day())
-    many[240]["suggestions"][0]["affected_products"][0]["version_constraints"] = [["affected", "<1.2.1"]]
-    tracker_pages(e, many)
-    e.check(extra=day())  # pages 2 to 11
-    assert "foo" not in [f["pname"] for f in e.findings()]
-    del many[20:130]  # pages move up by 11, foo from page 25 to page 14, the next run would start at 12
-    tracker_pages(e, many)
-    for _ in range(2):  # the gone issues are still in the copy: the step back may go too far once
-        e.check(extra=day())
-        row = e.status()["sources"]["nixpkgs tracker"]
-        assert row["ok"] and int(re.search(r"pages requested: (\d+)", row["detail"]).group(1)) <= 11, row
-    assert e.find("foo")["state"] == "open", "the step back goes the whole way at once and the place is kept"
-
-def t_tracker_reads_again_when_a_step_back_fills_the_run(e):
-    """Issues gone from the tracker stay in the copy: when stepping back over
-    them took the whole run, the next run started at the same place, saw
-    the same issues and stepped back again, every run, without a word."""
-    clock = [0.0]
-
-    def day(step=1.0):  # each run a day later: old issues are read again once a day
-        clock[0] += step
-        return {"SEQNIX_TEST_NOW": stamp(clock[0])}
-
-    many = [issue(300 + k, f"CVE-2026-{300 + k:04d}", "bar", ["<0.5"], "1.0", created=-(1 + k * 0.25)) for k in range(300)]
-    many[240] = issue(1, "CVE-2026-0001", "foo", ["<1.0"], "1.2.0", created=-(1 + 240 * 0.25))
-    tracker_pages(e, many)
-    e.check(extra=day())
-    e.check(extra=day())
-    many[240]["suggestions"][0]["affected_products"][0]["version_constraints"] = [["affected", "<1.2.1"]]
-    del many[110:200]
-    tracker_pages(e, many)
-    for _ in range(6):
-        e.check(extra=day())
-        if "foo" in [f["pname"] for f in e.findings()]:
-            break
-    assert e.find("foo")["state"] == "open", "the round goes on past the issues that left"
 
 def t_tracker_unknown_range_is_no_answer(e):
     """A constraint of status "unknown" was skipped like "unaffected": with
@@ -4151,6 +4549,541 @@ def t_tracker_unknown_range_is_no_answer(e):
     foo = e.find("foo")
     assert foo["state"] == "open" and foo["confidence"] == "version-unknown", (foo["state"], foo["confidence"])
     assert "CVE-2026-0001" in records_copy(e)["records"], "the record can settle what the tracker left open"
+
+
+def t_partial_check_without_scores(e):
+    os.rename(e.fx + "/epss.csv.gz", e.fx + "/scores.off")
+    assert e.check(kernel="6.18.30").returncode == 0
+    assert not e.status().get("last_success")
+    assert e.find("foo")["level"] == e.find("linux")["level"] == "critical"
+    assert "2 critical" in e.calls()[0]
+    e.clear_calls()
+    e.write()
+    e.check(kernel="6.18.30")
+    assert e.status()["last_success"] and not e.calls()
+
+
+def t_partial_check_without_kev(e):
+    os.rename(e.fx + "/kev.json", e.fx + "/no-kev")
+    e.issues.append(issue(9, "CVE-2026-0123", "curl", ["<8.24.0"], "8.23.0"))
+    e.tracker(e.issues)
+    assert e.check().returncode == 0
+    assert not e.status().get("last_success")
+    assert not e.status()["sources"]["kernel"]["ok"]
+    assert e.find("curl")["level"] == "high" and "curl" in e.calls()[0]
+    e.clear_calls()
+    e.write()
+    e.check()
+    assert e.find("foo")["level"] == "critical"
+    assert len(e.calls()) == 1 and "curl" not in e.calls()[0]
+
+
+def t_unreadable_nvd_record_with_invalid_kev_cache(e):
+    env = nvd_world(e, [{"cve": {"id": "CVE-2026-1234", "metrics": {"cvssMetricV31": []}}}])
+    os.makedirs(e.state, exist_ok=True)
+    with open(e.state + "/kev.json", "w") as fh:
+        json.dump({"entries": {}}, fh)
+    os.rename(e.fx + "/kev.json", e.fx + "/no-kev")
+    r = e.run("check", "--name-match", "now", "--quiet", extra=env)
+    assert r.returncode == 0, r.stderr
+    row = e.status()["sources"]["name match (NVD)"]
+    assert not row["ok"] and "without KEV" in row["error"], row
+
+
+def t_bad_kev_cache_cannot_clear_findings(e):
+    e.check(kernel="6.18.30")
+    path = e.state + "/kev.json"
+    with open(path) as f:
+        copy = json.load(f)
+    copy["entries"] = {}
+    with open(path, "w") as f:
+        json.dump(copy, f)
+    os.rename(e.fx + "/kev.json", e.fx + "/no-kev")
+    assert e.check(kernel="6.18.30").returncode == 0
+    assert not e.status()["sources"]["KEV"]["ok"]
+    assert e.find("linux")["state"] == "open"
+    assert e.find("foo")["level"] == "critical"
+
+
+def t_empty_kernel_record_is_read_again(e):
+    e.check(kernel="6.18.30")
+    path = e.state + "/kernel.json"
+    with open(path) as f:
+        copy = json.load(f)
+    copy["records"]["CVE-2026-9001"] = {}
+    with open(path, "w") as f:
+        json.dump(copy, f)
+    e.check(kernel="6.18.30")
+    assert e.status()["sources"]["kernel"]["ok"]
+    assert e.find("linux")["state"] == "open"
+    copy["records"]["CVE-2026-9001"] = {"http": 200, "fetched": stamp(), "ranges": "broken"}
+    with open(path, "w") as f:
+        json.dump(copy, f)
+    # An absent fixture means a valid 404 for another CNA. Here the
+    # server returns a record we cannot use to repair the local copy.
+    e.put("kernel-CVE-2026-9001.json", {"containers": {}})
+    assert e.check(kernel="6.18.30").returncode == 0
+    assert not e.status()["sources"]["kernel"]["ok"]
+    assert e.find("linux")["state"] == "open"
+    assert e.find("linux")["level"] == "critical"
+
+
+def t_lost_channel_cannot_close_a_tracker_finding(e):
+    e.put("config.json", {"channels": {"stable": "nixos-26.05", "edge": "nixos-unstable"}})
+    e.put("pkg-nixos-unstable.json", packages(notfoo="foo-1.2.0"))
+    e.issues[0] = issue(1, "CVE-2026-0001", "notfoo", ["<1.2.1"], "1.2.0")
+    e.write()
+    e.check()
+    assert e.find("foo")["level"] == "critical"
+    os.rename(e.fx + "/pkg-nixos-unstable.json", e.fx + "/missing")
+    for name in os.listdir(e.root + "/cache/index"):
+        if "unstable" in name:
+            os.rename(e.root + "/cache/index/" + name, e.root + "/" + name)
+    e.check()
+    assert not e.status()["sources"]["channel index"]["ok"]
+    assert e.status()["sources"]["name check"]["ok"]
+    assert e.find("foo")["state"] == "open"
+
+
+def t_exact_product_wins_over_partial_names(e):
+    products = e.issues[0]["suggestions"][0]["affected_products"]
+    products.append({"name": "foo server", "version_constraints": [["affected", "<1.2.8"]]})
+    e.inventory[e.inventory.index("foo-1.2.0")] = "foo-1.2.2"
+    e.write()
+    e.check()
+    assert not any(f["pname"] == "foo" for f in e.findings())
+
+
+def t_unindexed_python_name_is_not_a_bare_package(e):
+    e.issues[0] = issue(1, "CVE-2026-0001", "python3Packages.foo", ["<1.2.1"], "1.2.0")
+    e.inventory.append("python3.13-foo-1.2.0")
+    e.write()
+    e.check()
+    assert e.find("python3.13-foo")["level"] == "critical"
+    assert not any(f["pname"] == "foo" for f in e.findings())
+
+
+def t_record_needed_when_only_another_product_has_a_range(e):
+    cve = "CVE-2026-0001"
+    e.issues[0]["suggestions"][0]["affected_products"] = [
+        {"name": "foo", "version_constraints": []},
+        {"name": "other", "version_constraints": [["affected", "<3.0"]]}]
+    e.put("cve-" + cve + ".json", cve_record(cve, [
+        dict(product="foo", vendor="Example", defaultStatus="unaffected",
+             versions=[dict(status="affected", version="1.0.0", versionType="semver", lessThan="1.2.0")])]))
+    e.write()
+    e.check()
+    assert cve in records_copy(e)["records"]
+    assert not any(f["pname"] == "foo" for f in e.findings())
+
+
+def t_cvss_network_score_survives_other_vectors(e):
+    e.issues.append(issue(9, "CVE-2026-0123", "curl", ["<8.24.0"], "8.23.0"))
+    suggestion = e.issues[-1]["suggestions"][0]
+    local = dict(base_score=9.3, vector_string="CVSS:3.1/AV:L/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H")
+    net = dict(base_score=9.3, vector_string="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:L/A:N")
+    for scores, expected in [([local, net], "high"), ([net, local], "high"),
+                             ([local, dict(net, base_score=9.0)], "high"),
+                             ([local, dict(net, base_score=8.8)], "watch")]:
+        suggestion["metrics"] = scores
+        e.write()
+        e.check()
+        assert e.find("curl")["level"] == expected, scores
+
+
+def t_duplicate_suggestions_cannot_erase_an_affected_version(e):
+    cve = "CVE-2026-0001"
+    suggestions = e.issues[0]["suggestions"]
+    suggestions.append(issue(7, cve, "foo", ["<1.1"], "1.2.0")["suggestions"][0])
+    for _ in range(2):
+        e.write()
+        e.check()
+        f = e.find("foo")
+        assert f["state"] == "open" and f["level"] == "critical"
+        assert [c["id"] for c in f["cves"]] == [cve]
+        suggestions.reverse()
+
+
+def t_kev_notification_names_its_trigger(e):
+    cve = "CVE-2026-0123"
+    e.issues[0]["suggestions"].append(issue(5, cve, "foo", [], "1.2.0")["suggestions"][0])
+    e.kev[0]["cveID"] = cve
+    e.write()
+    e.check()
+    assert cve in e.calls()[0] and "(KEV)" in e.calls()[0]
+    assert e.find("foo")["confidence"] == "version-unknown"
+
+
+def t_new_kev_in_same_issue_is_told_once(e):
+    e.check(extra=SERVICE)
+    user = as_user(e, "alice")
+    assert len(told(e, user)) == 1
+    cve = "CVE-2026-0123"
+    e.issues[0]["suggestions"].append(issue(5, cve, "foo", ["<1.2.1"], "1.2.0")["suggestions"][0])
+    e.kev.append(kev_entry(cve, "Example", "Foo", "Foo example"))
+    e.write()
+    e.check(extra=SERVICE)
+    assert any(cve in call for call in told(e, user))
+    assert told(e, user) == []
+
+
+def t_new_kev_after_an_upgrade_of_the_local_history(e):
+    e.check()
+    e.clear_calls()
+    path = e.state + "/findings.json"
+    with open(path) as f:
+        data = json.load(f)
+    for finding in data["findings"].values():
+        finding.pop("notified_kev", None)
+    with open(path, "w") as f:
+        json.dump(data, f)
+    e.check()
+    assert not e.calls(), "no replay of old alerts"
+    cve = "CVE-2026-0123"
+    e.issues[0]["suggestions"].append(issue(5, cve, "foo", ["<1.2.1"], "1.2.0")["suggestions"][0])
+    e.kev.append(kev_entry(cve, "Example", "Foo", "Foo example"))
+    e.write()
+    e.check()
+    e.check()
+    assert len(e.calls()) == 1 and cve in e.calls()[0]
+
+
+def t_edits_of_cached_issues_past_the_window(e):
+    e.issues[0]["created_at"] = stamp(-89)
+    e.issues.reverse()
+    e.write()
+    e.check()
+    assert e.find("foo")["level"] == "critical"
+    e.issues[-1].update(status="NA", updated_at=stamp(2))
+    e.tracker(e.issues, NOW + timedelta(days=2))
+    e.check(extra={"SEQNIX_TEST_NOW": stamp(2)})
+    assert e.status()["sources"]["nixpkgs tracker"]["ok"]
+    assert e.find("foo")["state"] == "resolved"
+
+
+def put_drv(env, name, patches=""):
+    path = os.path.join(env["SEQNIX_TEST_DERIVATIONS"], "a-" + name + ".drv")
+    with open(path, "w") as fh:
+        fh.write(f'Derive([("out","/nix/store/a-{name}","","")],[],[],"x","/b",[],[("name","{name}"),("patches","{patches}")])')
+    return path
+
+
+def scan_for(e, env, cve):
+    r = e.run("check", "--name-match", "now", "--quiet", extra=env)
+    assert r.returncode == 0, r.stderr
+    assert e.status()["sources"]["NVD ranges"]["ok"]
+    return [f for f in e.findings() if f["state"] == "open" and any(c["id"] == cve for c in f["cves"])]
+
+
+def t_exact_kev_rechecks_current_package(e):
+    cve = "CVE-2026-0123"
+    e.kev.append(kev_entry(cve, "OpenBSD", "OpenSSH", "OpenSSH test"))
+    env = nvd_world(e, [nvd_merge(nvd_rec(cve, "openssh", version="10.6", update="p1"),
+                                  nvd_rec(cve, "openssh", version="10.6", update="p2"))])
+    old = put_drv(env, "openssh-10.6p1")
+    e.write()
+    first, = scan_for(e, env, cve)
+    assert first["level"] == "critical"
+    e.inventory[e.inventory.index("openssh-10.6p1")] = "openssh-10.6p2"
+    os.remove(old)
+    put_drv(env, "openssh-10.6p2")
+    e.write()
+    second, = scan_for(e, env, cve)
+    assert second["level"] == "critical" and first["id"] == second["id"]
+    assert second["installed"][0]["version"] == "10.6p2"
+
+
+def t_exact_kev_range_beats_name_only_hint(e):
+    cve = "CVE-2026-0123"
+    e.kev.append(kev_entry(cve, "OpenBSD", "OpenSSH", "OpenSSH test"))
+    env = nvd_world(e, [nvd_rec(cve, "openssh", end_excl="10.7")])
+    e.write()
+    for patch in ["", cve + ".patch"]:
+        put_drv(env, "openssh-10.6p1", patch)
+        f, = scan_for(e, env, cve)
+        assert f["confidence"] == "nvd-range" and f["level"] == "critical"
+
+
+def t_old_exact_kev_still_applies_to_old_build(e):
+    cve = "CVE-2026-0123"
+    e.kev.append(kev_entry(cve, "OpenBSD", "OpenSSH", "OpenSSH test", added=-60))
+    e.write()
+    f, = scan_for(e, nvd_world(e, [nvd_rec(cve, "openssh", end_excl="10.7")]), cve)
+    assert f["level"] == "critical"
+
+
+def t_tracker_exclusion_only_covers_its_own_product(e):
+    cve = "CVE-2026-0123"
+    e.issues.append(issue(9, cve, "foo", ["<1.2.0"], "1.2.0"))
+    e.kev.append(kev_entry(cve, "OpenBSD", "OpenSSH", "OpenSSH test"))
+    e.write()
+    f, = scan_for(e, nvd_world(e, [nvd_rec(cve, "openssh", end_excl="10.7")]), cve)
+    assert f["pname"] == "openssh" and f["level"] == "critical"
+
+
+def t_multiword_product_name(e):
+    cve = "CVE-2026-0123"
+    e.inventory.append("sample-app-1.0")
+    env = nvd_world(e, [nvd_rec(cve, "sample_app", end_excl="2.0")])
+    put_drv(env, "sample-app-1.0")
+    e.kev.append(kev_entry(cve, "Example", "Sample App", "Example"))
+    e.write()
+    f, = scan_for(e, env, cve)
+    assert f["pname"] == "sample-app"
+
+
+def t_older_channel_is_not_an_update(e):
+    e.issues[0]["suggestions"][0]["affected_products"][0]["version_constraints"] = [
+        ["affected", "==>= 1.2.0, < 1.4.0"]]
+    e.put("pkg-nixos-26.05.json", packages(foo="foo-1.1.9"))
+    e.write()
+    e.check()
+    assert "an update fixes it" not in e.run("list").stdout
+
+
+def t_hypothetical_backdoor_without_classifier_is_unconfirmed(e):
+    # Without a classifier answer the built-in pattern's hit is "possible
+    # malicious code, not confirmed" (high), whatever the phrasing: a local
+    # cut of one hypothetical phrasing is no measured bound.
+    s = e.issues[1]["suggestions"][0]
+    for title in (
+        "An attacker could install a backdoor on the target server",
+        "Allows an attacker to install a backdoor",
+    ):
+        s["title"] = title
+        e.write()
+        e.check()
+        f = e.find("bar")
+        assert (f["level"], f["type"]) == ("high", "malicious-unconfirmed"), (title, f["level"], f["type"])
+
+
+def t_whole_old_kev_guards_the_download_and_still_raises(e):
+    """A kept KEV older than 21 days was dropped whole: a catalogue that shrank
+    by half was then taken as good (no count to compare with), and with the
+    server down a package in KEV was judged as if KEV had no entry for it."""
+    e.kev += [kev_entry(f"CVE-2025-{1000 + i}", "Example", f"Other{i}", "Example Vulnerability") for i in range(8)]
+    e.kev.append(kev_entry("CVE-2026-0123", "Example", "Curl", "Example Curl Vulnerability"))
+    e.write()
+    e.check()
+    assert e.status()["sources"]["KEV"]["ok"]
+    full_check = e.status()["last_success"]
+    path = e.state + "/kev.json"
+    with open(path) as f:
+        copy = json.load(f)
+    copy["released"] = stamp(-22)
+    with open(path, "w") as f:
+        json.dump(copy, f)
+    full = e.kev
+    e.kev = full[:5]
+    e.write()
+    e.check()
+    row = e.status()["sources"]["KEV"]
+    assert not row["ok"] and "shrank" in row["error"], row
+    e.kev = full
+    e.write()
+    os.rename(e.fx + "/kev.json", e.fx + "/no-kev")
+    e.issues.append(issue(9, "CVE-2026-0123", "curl", ["<8.24.0"], "8.23.0"))
+    e.tracker(e.issues)
+    assert e.check().returncode == 0
+    assert not e.status()["sources"]["KEV"]["ok"]
+    assert e.status()["last_success"] == full_check, "no full check"
+    curl = [f for f in e.findings() if f["pname"] == "curl" and f["source"] == "tracker"]
+    assert [(f["level"], f["type"]) for f in curl] == [("critical", "exploited")], curl
+
+
+def t_lost_kev_keeps_the_reason_at_the_same_level(e):
+    """With KEV gone the finding kept only a lower level: at the same level
+    (another reason took over) the KEV entry was dropped from the finding, and
+    the next change of text lowered it to low."""
+    e.issues[0]["suggestions"][0]["affected_products"][0]["version_constraints"] = []
+    e.write()
+    e.check()
+    f = e.find("foo")
+    assert (f["level"], f["type"]) == ("high", "exploited-unconfirmed"), (f["level"], f["type"])
+    os.remove(e.state + "/kev.json")
+    os.rename(e.fx + "/kev.json", e.fx + "/no-kev")
+    for title in ["This release contains a backdoor", "Example issue"]:
+        e.issues[0]["suggestions"][0]["title"] = title
+        e.tracker(e.issues)
+        assert e.check().returncode == 0
+        assert not e.status()["sources"]["KEV"]["ok"]
+        f = e.find("foo")
+        assert (f["level"], f["type"]) == ("high", "exploited-unconfirmed"), (title, f["level"], f["type"])
+        assert any(c["kev"] for c in f["cves"]), title
+
+
+def epss_scores(e, **scores):
+    rows = [f"#model_version:v1,score_date:{stamp()}", "cve,epss,percentile"]
+    rows += [f"{cve.replace('_', '-')},{v},0.90000" for cve, v in scores.items()]
+    with gzip.open(os.path.join(e.fx, "epss.csv.gz"), "wt") as f:
+        f.write("\n".join(rows) + "\n")
+
+
+def t_epss_copy_without_its_scores_is_damaged(e):
+    """A copy whose scores were lost read as "no CVE has a score": the same
+    day's file was not downloaded again and bar fell from high to low."""
+    with open(os.path.join(e.fx, "epss.name"), "w") as f:
+        f.write("epss_scores-2026-11-28.csv.gz")
+    epss_scores(e, CVE_2026_0001="0.00100", CVE_2026_0002="0.50000")
+    e.check()
+    assert e.find("bar")["level"] == "high"
+    path = e.state + "/epss.json"
+    with open(path) as f:
+        copy = json.load(f)
+    copy["scores"] = {}
+    with open(path, "w") as f:
+        json.dump(copy, f)
+    e.check()
+    assert e.status()["sources"]["EPSS"]["ok"]
+    assert e.find("bar")["level"] == "high", "downloaded again"
+    with open(path, "w") as f:
+        json.dump(copy, f)
+    os.rename(e.fx + "/epss.csv.gz", e.fx + "/no-epss")
+    e.check()
+    assert not e.status()["sources"]["EPSS"]["ok"]
+    f = e.find("bar")
+    assert (f["level"], f["type"]) == ("high", "likely"), "the score of the open finding holds while EPSS is missing"
+
+
+def t_kept_epss_score_does_not_raise(e):
+    """While EPSS is missing the score kept from the open finding holds the
+    CVE where it was: a version newly found affected must not turn an old
+    score into a new high."""
+    bar = e.issues[1]["suggestions"][0]["affected_products"][0]
+    bar["version_constraints"] = []
+    e.write()
+    epss_scores(e, CVE_2026_0001="0.00100", CVE_2026_0002="0.50000")
+    e.check()
+    f = e.find("bar")
+    assert (f["level"], f["type"]) == ("watch", "likely"), (f["level"], f["type"])
+    os.remove(e.state + "/epss.json")
+    os.rename(e.fx + "/epss.csv.gz", e.fx + "/no-epss")
+    bar["version_constraints"] = [["affected", "<2.0"]]
+    e.tracker(e.issues)
+    # Twice: the second run reads the row the first wrote, with the kept
+    # score beside the new verdict.
+    for run in range(2):
+        e.check()
+        assert not e.status()["sources"]["EPSS"]["ok"]
+        f = e.find("bar")
+        assert (f["level"], f["type"]) == ("watch", "likely"), (run, f["level"], f["type"])
+    assert not any("bar" in c for c in e.calls())
+
+
+def t_tracker_list_of_exact_versions_is_either(e):
+    """Audit example 9: "==1.2.0, 1.2.2" was read as both at once, so no
+    version could be affected."""
+    e.issues[0]["suggestions"][0]["affected_products"][0]["version_constraints"] = [["affected", "==1.2.0, 1.2.2"]]
+    e.write()
+    e.check()
+    f = e.find("foo")
+    assert (f["level"], f["confidence"]) == ("critical", "confirmed"), (f["level"], f["confidence"])
+    e.inventory[e.inventory.index("foo-1.2.0")] = "foo-1.2.1"
+    e.write()
+    e.check()
+    f = e.find("foo")
+    assert (f["state"], f["level"], f["confidence"]) == ("open", "high", "version-unknown"), (f["state"], f["level"], f["confidence"])
+
+
+def t_snapshot_version_is_not_compared_with_releases(e):
+    """Audit example 36: "0-unstable-2026-12-12" is a git snapshot, not
+    a release below 1.2.1."""
+    e.inventory[e.inventory.index("foo-1.2.0")] = "foo-0-unstable-2026-12-12"
+    e.write()
+    e.check()
+    f = e.find("foo")
+    assert (f["level"], f["confidence"]) == ("high", "version-unknown"), (f["level"], f["confidence"])
+
+
+def t_cve_record_series_and_changes(e):
+    """Audit examples 19 and 30: an unaffected range from 1.0.0 up to the
+    series 1.4.* covers 1.2.0, and a range with change points is read, not
+    left unknown."""
+    cve = "CVE-2026-0001"
+    e.issues[0]["suggestions"][0]["affected_products"][0]["version_constraints"] = []
+    e.write()
+    e.put("cve-" + cve + ".json", cve_record(cve, [dict(
+        product="foo", vendor="Example", defaultStatus="affected",
+        versions=[dict(status="unaffected", version="1.0.0", versionType="semver", lessThan="1.4.*")])]))
+    e.check()
+    assert not any(f["pname"] == "foo" and f["state"] == "open" for f in e.findings())
+    os.unlink(os.path.join(e.state, "cverecords.json"))
+    e.put("cve-" + cve + ".json", cve_record(cve, [dict(
+        product="foo", vendor="Example", defaultStatus="unaffected",
+        versions=[dict(status="affected", version="1.0.0", versionType="semver", lessThan="1.4.0",
+                       changes=[dict(at="1.3.0", status="unaffected")])])]))
+    e.check()
+    f = e.find("foo")
+    assert (f["state"], f["level"], f["confidence"]) == ("open", "critical", "record-range"), (f["state"], f["level"], f["confidence"])
+
+
+def t_records_kept_unreadable_by_an_older_build_are_asked_again(e):
+    """A record kept with an entry an older build could not read (change
+    points) was read again only at its next refresh, a week or a month later."""
+    cve = "CVE-2026-0001"
+    e.issues[0]["suggestions"][0]["affected_products"][0]["version_constraints"] = []
+    e.write()
+    e.put("cve-" + cve + ".json", cve_record(cve, [dict(
+        product="foo", vendor="Example", defaultStatus="unaffected",
+        versions=[dict(status="affected", version="1.0.0", versionType="semver", lessThan="1.4.0",
+                       changes=[dict(at="1.3.0", status="unaffected")])])]))
+    e.check()
+    assert e.find("foo")["confidence"] == "record-range"
+    # As an older build kept it: the entry unreadable, no list of records
+    # to ask for again.
+    copy = records_copy(e)
+    entry = copy["records"][cve]["entries"][0]
+    entry[3], entry[4] = False, []
+    del copy["requeue"]
+    with open(os.path.join(e.state, "cverecords.json"), "w") as fh:
+        json.dump(copy, fh)
+    e.check()
+    assert e.find("foo")["confidence"] == "record-range", e.find("foo")["confidence"]
+    assert records_copy(e)["requeue"] == []
+
+
+def t_old_kev_does_not_lower_an_exact_kev_range(e):
+    """With only an old KEV copy the NVD ranges of KEV's CVEs were not read,
+    and the exact OpenSSH finding fell from critical to a manual check."""
+    e.kev += [kev_entry("CVE-2026-0008", "OpenBSD", "OpenSSH", "OpenSSH Example", added=0)]
+    env = nvd_world(e, [nvd_rec("CVE-2026-0008", "openssh", version="10.6", update="p1")])
+    e.write()
+    r = e.run("check", "--name-match", "now", "--quiet", extra=env)
+    assert r.returncode == 0, r.stderr
+    key = lambda: [f for f in e.findings() if f["key"] == "K:CVE-2026-0008"][0]
+    assert (key()["level"], key()["confidence"]) == ("critical", "nvd-range"), key()
+    path = e.state + "/kev.json"
+    with open(path) as fh:
+        copy = json.load(fh)
+    copy["released"] = stamp(-22)
+    with open(path, "w") as fh:
+        json.dump(copy, fh)
+    os.rename(e.fx + "/kev.json", e.fx + "/no-kev")
+    assert e.run("check", "--quiet", extra=env).returncode == 0
+    assert not e.status()["sources"]["KEV"]["ok"]
+    f = key()
+    assert (f["state"], f["level"], f["confidence"]) == ("open", "critical", "nvd-range"), (f["level"], f["confidence"], [x["text"] for x in f["events"]])
+    # Read for the old copy's CVEs, not only held: the ranges are there.
+    row = e.status()["sources"]["NVD ranges"]
+    assert "records with versions: 1," in row["detail"] + row["error"], row
+
+
+def t_kept_epss_cap_follows_the_finding_down(e):
+    """The cap of a kept score stayed where the first run without EPSS put
+    it: after a run that lowered the CVE, the old score raised it again."""
+    bar = e.issues[1]["suggestions"][0]["affected_products"][0]
+    epss_scores(e, CVE_2026_0001="0.00100", CVE_2026_0002="0.50000")
+    e.check()
+    assert (e.find("bar")["level"], e.find("bar")["type"]) == ("high", "likely")
+    os.remove(e.state + "/epss.json")
+    os.rename(e.fx + "/epss.csv.gz", e.fx + "/no-epss")
+    for constraints, want in [([], ("watch", "likely")), ([["affected", "<2.0"]], ("watch", "likely"))]:
+        bar["version_constraints"] = constraints
+        e.tracker(e.issues)
+        e.check()
+        f = e.find("bar")
+        assert (f["level"], f["type"]) == want, (constraints, f["level"], f["type"])
+
 
 def main():
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("t_") and callable(f)]

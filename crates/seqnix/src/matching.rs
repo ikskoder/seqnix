@@ -903,11 +903,14 @@ pub fn attr_pnames(attr: &str, index: &Index) -> Result<(BTreeSet<String>, bool)
         return Ok((out, true));
     }
     // For attributes the index does not have (removed or renamed).
-    let last = py_lower(attr.rsplit('.').next().unwrap_or(attr));
-    out.insert(strip_number_suffix(&last));
-    out.insert(last);
+    // python_installed checks interpreter-qualified store names. Guessing
+    // the bare suffix here would also match an unrelated native package.
     if let Some(p) = python_attr(attr) {
         out.insert(p);
+    } else if !attr.starts_with("python3Packages.") {
+        let last = py_lower(attr.rsplit('.').next().unwrap_or(attr));
+        out.insert(strip_number_suffix(&last));
+        out.insert(last);
     }
     out.retain(|x| pname_re(x));
     Ok((out, false))
@@ -937,8 +940,8 @@ fn alnum(s: &str) -> String {
         .collect()
 }
 
-/// The tracker's products of a CVE that this package is: those whose name
-/// is close to the package name when there are several, else all.
+/// Prefer exact products. When there are several, use a partial match
+/// only if it identifies one of them unambiguously.
 fn near_products<'a>(
     sug: &'a Map,
     pname: &str,
@@ -953,6 +956,18 @@ fn near_products<'a>(
     }
     if parsed.len() > 1 {
         let key = alnum(pname);
+        let own = crate::records::own_names(pname);
+        let exact: Vec<_> = parsed
+            .iter()
+            .copied()
+            .filter(|(name, _)| {
+                let n = alnum(&py_lower(name));
+                !n.is_empty() && (n == key || own.contains(&n))
+            })
+            .collect();
+        if !exact.is_empty() {
+            return Ok(exact);
+        }
         let near: Vec<(&str, &[Value])> = parsed
             .iter()
             .filter(|(name, _)| {
@@ -961,14 +976,14 @@ fn near_products<'a>(
             })
             .copied()
             .collect();
-        if !near.is_empty() {
-            parsed = near;
-        }
+        // Ambiguous products can have incompatible release schedules.
+        // Do not turn their union into a confirmed range for this package.
+        parsed = if near.len() == 1 { near } else { Vec::new() };
     }
     Ok(parsed)
 }
 
-/// The constraints of the CVE product that this package is, or all of them.
+/// The constraints of the selected CVE product, empty if ambiguous.
 fn constraints_for(sug: &Map, pname: &str) -> Result<Constraints, SourceError> {
     let mut out = Vec::new();
     for (_, cons) in near_products(sug, pname)? {
@@ -1223,11 +1238,17 @@ type TrackerRow = (String, CveRow, Value, Option<String>, Option<Value>);
 /// One CVE of a tracker candidate, as judged.
 struct CveRow {
     verdict: Verdict,
+    confidence: &'static str,
+    versions: Vec<String>,
     mal: bool,
     mal_maybe: bool,
     kev: Value,
     epss: Value,
     cvss: Value,
+    /// Set when `epss` is a score kept from the open finding (EPSS could
+    /// not be had): the level and type this CVE gave that finding. The
+    /// kept score may hold the CVE there, never raise it beyond.
+    epss_cap: Option<(&'static str, &'static str)>,
 }
 
 /// The KEV entry of a CVE, None when there is none (or an empty one).
@@ -1245,17 +1266,127 @@ fn kev_entries(kev: &Value) -> Result<&Map, SourceError> {
         .ok_or_else(|| damaged(KEV))
 }
 
-/// `{"added": e["added"], "ransom": e["ransom"]}`.
+/// `{"added", "ransom", "mal"}` of a KEV entry. `mal` is KEV's own mark of
+/// planted code, kept apart from the classifier's answer so that a row
+/// carried over while KEV is missing keeps it (`Fallback`).
 fn kev_ref(e: &Map) -> Result<Value, SourceError> {
     Ok(Value::Object(obj([
         ("added", req(e, "added", KEV)?.clone()),
         ("ransom", req(e, "ransom", KEV)?.clone()),
+        ("mal", Value::Bool(e.get("mal").is_some_and(Value::truthy))),
     ])))
+}
+
+/// What a tracker candidate keeps from the open finding of the same key
+/// while KEV or EPSS cannot be had (neither downloaded nor a fresh copy):
+/// a missing source is "could not look", so it must neither lower a finding
+/// nor take its reason away at the same level. Per CVE: the KEV entry as the
+/// finding last had it (its `mal` only when stored apart, older rows say
+/// nothing about it), and the EPSS score, which may only keep what that CVE
+/// gave before, never raise beyond it (an old score can have fallen since).
+pub struct Fallback<'a> {
+    pub old: &'a Map,
+    pub kev_missing: bool,
+    pub epss_missing: bool,
+}
+
+impl Fallback<'_> {
+    /// The stored row of `cve` in the open finding `key`.
+    fn row(&self, key: &str, cve: &str) -> Option<&Map> {
+        let f = self.old.get(key)?.as_object()?;
+        if f.get("state").and_then(Value::as_str) != Some("open") {
+            return None;
+        }
+        f.get("cves")?
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_object)
+            .find(|r| r.get("id").and_then(Value::as_str) == Some(cve))
+    }
+}
+
+fn verdict_of(word: &str) -> Option<Verdict> {
+    match word {
+        "affected" => Some(Verdict::Affected),
+        "unaffected" => Some(Verdict::Unaffected),
+        "unknown" => Some(Verdict::Unknown),
+        _ => None,
+    }
+}
+
+/// The level and type a stored row gave its finding, None when it cannot
+/// be read.
+fn stored_level(r: &Map, pname: &str, epss_threshold: f64) -> Option<(&'static str, &'static str)> {
+    let row = CveRow {
+        verdict: verdict_of(r.get("verdict")?.as_str()?)?,
+        confidence: "",
+        versions: Vec::new(),
+        mal: r.get("mal").is_some_and(Value::truthy),
+        mal_maybe: r.get("mal_maybe").is_some_and(Value::truthy),
+        kev: r.get("kev").cloned().unwrap_or(Value::Null),
+        epss: r.get("epss").cloned().unwrap_or(Value::Null),
+        cvss: r.get("cvss").cloned().unwrap_or(Value::Null),
+        epss_cap: None,
+    };
+    cve_level(&row, pname, epss_threshold).ok()
+}
+
+/// The cap a row was given while its EPSS score was a kept one.
+fn stored_cap(r: &Map) -> Option<(&'static str, &'static str)> {
+    const LEVELS: [&str; 4] = ["critical", "high", "watch", "info"];
+    const KINDS: [&str; 8] = [
+        "malicious",
+        "malicious-unconfirmed",
+        "exploited",
+        "exploited-unconfirmed",
+        "likely",
+        "severe-frontline",
+        "frontline",
+        "other",
+    ];
+    let [level, kind] = r.get("epss_kept")?.as_array()? else {
+        return None;
+    };
+    let level = LEVELS.into_iter().find(|l| Some(*l) == level.as_str())?;
+    let kind = KINDS.into_iter().find(|k| Some(*k) == kind.as_str())?;
+    Some((level, kind))
+}
+
+/// `cve_level` with the cap of a kept EPSS score: what the row gives
+/// beyond the cap only counts when it gives it without the kept score.
+fn row_level(
+    c: &CveRow,
+    pname: &str,
+    epss_threshold: f64,
+) -> Result<(&'static str, &'static str), SourceError> {
+    let with = cve_level(c, pname, epss_threshold)?;
+    let Some(cap) = c.epss_cap else {
+        return Ok(with);
+    };
+    if rank(with.0) <= rank(cap.0) {
+        return Ok(with);
+    }
+    let without = cve_level_by(c, &Value::Null, pname, epss_threshold)?;
+    Ok(if rank(without.0) >= rank(cap.0) {
+        without
+    } else {
+        cap
+    })
 }
 
 /// The level and type of a tracker candidate from one of its CVEs.
 fn cve_level(
     c: &CveRow,
+    pname: &str,
+    epss_threshold: f64,
+) -> Result<(&'static str, &'static str), SourceError> {
+    cve_level_by(c, &c.epss, pname, epss_threshold)
+}
+
+/// `cve_level` with the EPSS score given apart.
+fn cve_level_by(
+    c: &CveRow,
+    epss: &Value,
     pname: &str,
     epss_threshold: f64,
 ) -> Result<(&'static str, &'static str), SourceError> {
@@ -1287,7 +1418,7 @@ fn cve_level(
         } else {
             ("high", "exploited-unconfirmed")
         }
-    } else if affected && epss_high(&c.epss, epss_threshold)? {
+    } else if affected && epss_high(epss, epss_threshold)? {
         ("high", "likely")
     } else if affected
         && EXPOSED.contains(&pname)
@@ -1297,7 +1428,7 @@ fn cve_level(
         ("high", "severe-frontline")
     } else if FRONTLINE.contains(&pname) && affected {
         ("watch", "frontline")
-    } else if epss_high(&c.epss, epss_threshold)? {
+    } else if epss_high(epss, epss_threshold)? {
         ("watch", "likely")
     } else {
         ("info", "other")
@@ -1308,7 +1439,7 @@ fn cve_level(
 #[derive(Default)]
 struct PerPname<'a> {
     attrs: BTreeSet<String>,
-    sugs: BTreeMap<String, &'a Map>,
+    sugs: BTreeMap<String, Vec<&'a Map>>,
 }
 
 /// What `match_tracker` found besides the candidates.
@@ -1343,6 +1474,7 @@ pub fn match_tracker(
     nvd: &NvdRecords,
     pins: &crate::pins::Pins,
     epss_threshold: f64,
+    fallback: &Fallback,
 ) -> Result<(Cands, TrackerNotes), SourceError> {
     let mut cands = Cands::default();
     let mut notes = TrackerNotes::default();
@@ -1396,7 +1528,14 @@ pub fn match_tracker(
                     };
                     if let Some((_, e)) = per.get_mut(at) {
                         e.attrs.insert(attr.to_string());
-                        e.sugs.insert(cve.to_string(), s);
+                        let suggestions = e.sugs.entry(cve.to_string()).or_default();
+                        // Several attrs of one suggestion can resolve to this package.
+                        if suggestions
+                            .last()
+                            .is_none_or(|last| !std::ptr::eq(*last, s))
+                        {
+                            suggestions.push(s);
+                        }
                     }
                 }
             }
@@ -1406,19 +1545,17 @@ pub fn match_tracker(
                 continue;
             };
             let mut worst_by_version: HashMap<&str, Verdict> = HashMap::new();
-            // The same without the CVE records: what "confirmed" means.
-            let mut tracker_affected = false;
-            // With the CVE records, without the NVD: "record-range".
-            let mut record_affected = false;
-            // Raised by the NVD only: "nvd-range".
-            let mut nvd_affected = false;
             let mut lowered_here = false;
             let mut rows: Vec<TrackerRow> = Vec::new();
             let mut live = Vec::new();
             // Every CVE of the issue, also those the installed versions are
             // past: a channel may still ship an affected one.
             let mut all_bases = Vec::new();
-            for (cve, s) in &e.sugs {
+            for (cve, s) in e
+                .sugs
+                .iter()
+                .flat_map(|(id, group)| group.iter().map(move |s| (id, *s)))
+            {
                 notes.judged.insert(cve.clone());
                 notes.judged_pairs.insert((cve.clone(), pn.clone()));
                 let cons = constraints_for(s, pn)?;
@@ -1443,6 +1580,7 @@ pub fn match_tracker(
                     nvd: nvd.get(cve).cloned(),
                 };
                 let mut per_cve = Verdict::Unaffected;
+                let mut matching_versions = Vec::new();
                 let mut per_cve_tracker = Verdict::Unaffected;
                 // After the CVE record, before the NVD.
                 let mut per_cve_record = Verdict::Unaffected;
@@ -1471,9 +1609,6 @@ pub fn match_tracker(
                         }
                     }
                     per_cve_tracker = worse(per_cve_tracker, v);
-                    if v == Verdict::Affected {
-                        tracker_affected = true;
-                    }
                     let products: Vec<&str> = basis.products.iter().map(String::as_str).collect();
                     let answer = match &basis.record {
                         Some(r) => crate::records::judge_record(r, ver, pn, &products)?,
@@ -1482,11 +1617,10 @@ pub fn match_tracker(
                     let (v, decided) = crate::records::combine(v, answer);
                     by_record |= decided;
                     per_cve_record = worse(per_cve_record, v);
-                    if v == Verdict::Affected {
-                        record_affected = true;
+                    let (v, _) = nvd_raise(v, basis.nvd.as_ref(), &names, ver);
+                    if v != Verdict::Unaffected {
+                        matching_versions.push((ver, v));
                     }
-                    let (v, raised) = nvd_raise(v, basis.nvd.as_ref(), &names, ver);
-                    nvd_affected |= raised;
                     let prev = worst_by_version
                         .get(ver.as_str())
                         .copied()
@@ -1503,20 +1637,72 @@ pub fn match_tracker(
                 }
                 let k = kev_entry(entries.as_ref().map_err(Clone::clone)?, cve)?;
                 let wv = wording_verdict(s, wording)?;
-                let row = CveRow {
-                    verdict: per_cve,
-                    mal: wv == WordingVerdict::Yes
-                        || k.is_some_and(|k| k.get("mal").is_some_and(Value::truthy)),
-                    mal_maybe: wv == WordingVerdict::Unconfirmed,
-                    kev: k.map(kev_ref).transpose()?.unwrap_or(Value::Null),
-                    epss: scores
-                        .as_ref()
-                        .map_err(Clone::clone)?
-                        .get(cve)
+                let key = format!("T:{code}:{pn}");
+                let kept = if fallback.kev_missing || fallback.epss_missing {
+                    fallback.row(&key, cve)
+                } else {
+                    None
+                };
+                let kev = match k {
+                    Some(k) => kev_ref(k)?,
+                    None if fallback.kev_missing => kept
+                        .and_then(|r| r.get("kev"))
+                        .filter(|v| v.as_object().is_some_and(|m| !m.is_empty()))
                         .cloned()
                         .unwrap_or(Value::Null),
-                    cvss: req(s, "cvss", TRACKER)?.clone(),
+                    None => Value::Null,
                 };
+                let kev_mal = kev.get("mal").is_some_and(Value::truthy);
+                let score = scores.as_ref().map_err(Clone::clone)?.get(cve).cloned();
+                let kept_score = match score {
+                    None if fallback.epss_missing => kept
+                        .and_then(|r| r.get("epss"))
+                        .filter(|v| v.truthy())
+                        .cloned(),
+                    _ => None,
+                };
+                let mut row = CveRow {
+                    verdict: per_cve,
+                    versions: matching_versions
+                        .into_iter()
+                        .filter(|(_, v)| *v == per_cve)
+                        .map(|(v, _)| v.clone())
+                        .collect(),
+                    confidence: if per_cve_tracker == Verdict::Affected {
+                        "confirmed"
+                    } else if per_cve_record == Verdict::Affected {
+                        "record-range"
+                    } else if per_cve == Verdict::Affected {
+                        "nvd-range"
+                    } else {
+                        "version-unknown"
+                    },
+                    mal: wv == WordingVerdict::Yes || kev_mal,
+                    mal_maybe: wv == WordingVerdict::Unconfirmed,
+                    kev,
+                    epss: score.unwrap_or(Value::Null),
+                    cvss: req(s, "cvss", TRACKER)?.clone(),
+                    epss_cap: None,
+                };
+                // A kept score only keeps what this CVE gave the finding
+                // before: with a version newly found affected it would
+                // raise on a score that may have fallen since. A stored row
+                // that cannot be read keeps nothing.
+                // The cap goes on with the row (`epss_kept`) while EPSS stays
+                // missing: worked out again from a row that already holds a
+                // kept score, it would be what that score gave, a raise. And
+                // it follows the row down: after a run that lowered the CVE
+                // (its verdict back to unknown) the lower of the two holds.
+                if let (Some(kept_score), Some(r)) = (kept_score, kept)
+                    && let Some(cap) = match (stored_cap(r), stored_level(r, pn, epss_threshold)) {
+                        (Some(a), Some(b)) => Some(if rank(b.0) < rank(a.0) { b } else { a }),
+                        (a, b) => a.or(b),
+                    }
+                {
+                    row.epss = kept_score;
+                    row.epss_cap = Some(cap);
+                }
+                let row = row;
                 let title = req(s, "title", TRACKER)?.clone();
                 // Named only when the record changed this CVE's verdict.
                 let decided_by = if by_record && per_cve_record != per_cve_tracker {
@@ -1538,7 +1724,32 @@ pub fn match_tracker(
                 } else {
                     None
                 };
-                rows.push((cve.clone(), row, title, decided_by, nvd_mark));
+                // Repeated suggestions are independent evidence. Judge each
+                // before combining them, so an unrelated range cannot cancel
+                // a positive result or lend it a different CVSS vector.
+                let mut candidate = (cve.clone(), row, title, decided_by, nvd_mark);
+                if let Some(previous) = rows.last_mut().filter(|r| r.0 == *cve) {
+                    let score = |r: &TrackerRow| -> Result<_, SourceError> {
+                        let (level, kind) = row_level(&r.1, pn, epss_threshold)?;
+                        Ok((
+                            rank(level),
+                            verdict_rank(r.1.verdict),
+                            kind == "malicious",
+                            r.1.confidence == "confirmed",
+                            r.2.as_str().unwrap_or_default().to_owned(),
+                        ))
+                    };
+                    if score(&candidate)? > score(previous)? {
+                        std::mem::swap(previous, &mut candidate);
+                    }
+                    if previous.1.verdict == candidate.1.verdict {
+                        previous.1.versions.extend(candidate.1.versions);
+                        previous.1.versions.sort();
+                        previous.1.versions.dedup();
+                    }
+                } else {
+                    rows.push(candidate);
+                }
                 live.push(basis);
             }
             if rows.is_empty() {
@@ -1562,25 +1773,33 @@ pub fn match_tracker(
                 })
                 .collect();
             let (mut level, mut ftype) = ("info", "other");
-            for (_, c, _, _, _) in &rows {
-                let (lv, ty) = cve_level(c, pn, epss_threshold)?;
+            let mut lead = 0;
+            for (i, (_, c, _, _, _)) in rows.iter().enumerate() {
+                let (lv, ty) = row_level(c, pn, epss_threshold)?;
                 // At the same level "malicious" names the finding: a
                 // compromised release that is also in KEV is first of all a
                 // compromised release.
                 if rank(lv) > rank(level)
                     || (lv == level
                         && ((ty == "malicious" && ftype != "malicious")
-                            || (ty.starts_with("exploited") && ftype == "malicious-unconfirmed")))
+                            || (ty.starts_with("exploited")
+                                && !ftype.starts_with("exploited")
+                                && ftype != "malicious")))
                 {
                     (level, ftype) = (lv, ty);
+                    lead = i;
                 }
             }
+            // Keep the trigger, its confidence and its own versions together.
+            rows.rotate_left(lead);
+            let confidence = rows.first().ok_or_else(|| damaged(TRACKER))?.1.confidence;
             let cves: Vec<Value> = rows
                 .into_iter()
                 .map(|(id, c, title, decided_by, nvd_mark)| {
                     let mut m = obj([
                         ("id", id.into()),
                         ("verdict", verdict_word(c.verdict).into()),
+                        ("versions", strs(&c.versions)),
                         ("mal", c.mal.into()),
                         ("mal_maybe", c.mal_maybe.into()),
                         ("kev", c.kev),
@@ -1588,6 +1807,12 @@ pub fn match_tracker(
                         ("cvss", c.cvss),
                         ("title", title),
                     ]);
+                    if let Some((level, kind)) = c.epss_cap {
+                        m.insert(
+                            "epss_kept".into(),
+                            Value::from(vec![level.into(), kind.into()]),
+                        );
+                    }
                     // The update date of the CVE record that decided the
                     // verdict of an installed version, when one did.
                     if let Some(d) = decided_by {
@@ -1616,19 +1841,7 @@ pub fn match_tracker(
                 ("title", req(it, "title", TRACKER)?.clone()),
                 ("installed", Value::Array(installed)),
                 ("cves", Value::Array(cves)),
-                (
-                    "confidence",
-                    if tracker_affected {
-                        "confirmed"
-                    } else if record_affected {
-                        "record-range"
-                    } else if nvd_affected {
-                        "nvd-range"
-                    } else {
-                        "version-unknown"
-                    }
-                    .into(),
-                ),
+                ("confidence", confidence.into()),
                 ("attrs", strs(&e.attrs)),
                 ("fix", tip_versions(&e.attrs, pn, index, &all_bases)?),
                 (
@@ -1751,7 +1964,10 @@ pub fn match_kernel(
         let mut fixed: Option<String> = None;
         for (root, ver) in kvers {
             let (verdict, fx) = kernel_judge(&ranges, ver);
-            if fixed.as_deref().is_none_or(str::is_empty) {
+            if verdict == KernelVerdict::Affected
+                && matches!(root.as_str(), "booted" | "current")
+                && fixed.as_deref().is_none_or(str::is_empty)
+            {
                 fixed = fx;
             }
             match by_version.iter_mut().find(|(v, _, _)| *v == ver.as_str()) {
@@ -1960,11 +2176,22 @@ fn read_baseline(v: &Value) -> Result<Vec<(String, Vec<String>)>, SourceError> {
 /// "New" is counted from today, not from when the tool was installed: an
 /// entry from last year must not fire against a browser installed this
 /// morning, which already carries the fix.
+///
+/// One exception: a KEV product that is exactly the package's alias
+/// (`openssh`, never an engine family) whose NVD range, with an upper bound
+/// and of place `any`, holds an installed version today. That is no guess
+/// about a family but the package itself in an exploited range, so it
+/// counts whatever the entry's age, whether the tracker covers the CVE for
+/// another package, and whatever version the finding started from (an
+/// update within the range keeps it open). A pair the tracker judged for
+/// this very package stays the tracker's. Such a finding replaces the
+/// name-only lead of the same CVE and package (`V:`, check.rs).
 #[allow(clippy::too_many_arguments)]
 pub fn match_families(
     kev: &Value,
     inv: &Inventory,
     covered: &HashSet<String>,
+    tracker_pairs: &HashSet<(String, String)>,
     old: &Map,
     index: &Index,
     nvd: &NvdRecords,
@@ -1978,14 +2205,8 @@ pub fn match_families(
         req(e, "added", KEV)?;
         let key = format!("K:{cve}");
         let prev = old.get(&key).filter(|p| p.truthy());
-        if covered.contains(cve) {
-            continue;
-        }
         let product = py_lower(req_str(e, "product", KEV)?);
         if product.contains("kernel") {
-            continue;
-        }
-        if prev.is_none() && (!allow_new || !kev_still_new(e, now)) {
             continue;
         }
         let text = py_lower(&format!(
@@ -2021,7 +2242,28 @@ pub fn match_families(
         if members.is_empty() {
             continue;
         }
-        let stored = match prev {
+        // A manual hint ages out. A positive, unconditional range for
+        // this exact product applies to every installed version today.
+        let record = nvd.get(cve);
+        let names = if exact_alias {
+            if tracker_pairs.contains(&(cve.to_string(), label.to_string())) {
+                continue;
+            }
+            crate::records::own_names(label)
+        } else {
+            Vec::new()
+        };
+        let exact_affected = exact_alias
+            && inv.get(label).is_some_and(|vs| {
+                vs.keys()
+                    .any(|v| nvd_raise(Verdict::Unknown, record, &names, v).1)
+            });
+        if !exact_affected
+            && (covered.contains(cve) || (prev.is_none() && (!allow_new || !kev_still_new(e, now))))
+        {
+            continue;
+        }
+        let stored = match prev.filter(|_| !exact_affected) {
             Some(Value::Object(p)) => p.get("baseline").filter(|b| b.truthy()),
             Some(_) => return Err(damaged(FINDINGS)),
             None => None,
@@ -2064,12 +2306,6 @@ pub fn match_families(
         // (the package is the product, as openssh): its record's range is
         // about that package. Never a family of programs that embed an
         // engine: the NVD's product (chrome) is not the program.
-        let record = nvd.get(cve);
-        let names = if exact_alias {
-            crate::records::own_names(label)
-        } else {
-            Vec::new()
-        };
         let mut raised = false;
         // The installed versions of the package the NVD showed affected.
         let mut affected_here: BTreeSet<String> = BTreeSet::new();
@@ -2351,7 +2587,14 @@ pub fn match_name_matches(
                 .iter()
                 .find(|(a, _)| *a == lowered)
                 .map(|(_, p)| *p);
-            if !words.contains(pn) && alias != Some(pn) {
+            let tokens = |s: &str| {
+                s.split(['-', '_', ' '])
+                    .filter(|w| !w.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            let same_words = pn.contains(['-', '_']) && tokens(pn) == tokens(&lowered);
+            if !words.contains(pn) && alias != Some(pn) && !same_words {
                 // e.g. `bolt` the Thunderbolt daemon vs Bolt CMS
                 dropped = dropped.saturating_add(1);
                 continue;

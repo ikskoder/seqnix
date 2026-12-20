@@ -42,7 +42,7 @@ use crate::releases::{Store, store_dir};
 use crate::state::{cache_dir, load_json, save_json, state_dir};
 use crate::text::clean;
 use crate::time::{Timestamp, parse_iso};
-use crate::tracker::{TRACKER_URL, Walk, sync_tracker};
+use crate::tracker::{Progress, RECONCILE_DAYS, Walk, sync_tracker};
 use crate::wording::{Wording, good_answer};
 use nvdscan::nvd::Db;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -86,14 +86,20 @@ const LONG_RECORD_RUN: usize = 20;
 const KERNEL_PACE: Duration = Duration::from_millis(500);
 const HTTP_TIME: Duration = Duration::from_secs(180);
 
-/// The sources a full check needs.
-const CRITICAL_SOURCES: [&str; 6] = [
+/// The sources without which a run is no full check. The channel index
+/// is one too (the owner's choice): a channel of the settings that
+/// does not exist, or an index that could not be had for a week, hides the
+/// insecure marks and the update advice, and the run was still called a
+/// full check. A channel that cannot be asked while its copy is recent is
+/// no failure (`index::TRUSTED_DAYS`).
+pub const CRITICAL_SOURCES: [&str; 7] = [
     "system",
     "nixpkgs tracker",
     "KEV",
     "EPSS",
     "kernel",
     "name check",
+    "channel index",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,9 +122,11 @@ pub struct CheckArgs {
 /// classifier), so the panic message does not say the check stopped.
 pub static CONTAINED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The name-match scan: the resolved roots to its results.
+/// The name-match scan uses the resolved roots and the validated KEV
+/// copy. Null means that unreadable NVD records cannot be cleared.
 pub type NameMatchScan<'a> = &'a mut dyn FnMut(
     &BTreeMap<String, String>,
+    &Value,
     &mut dyn FnMut(&str),
 ) -> Result<Value, SourceError>;
 
@@ -218,7 +226,17 @@ const NVD_KEPT: &str = "nvdranges.txt";
 /// not look", not "nothing to raise": the records the last good reading
 /// used are kept in the state directory and used instead, so a finding the
 /// NVD raised does not fall back for a run.
-fn nvd_for(issues: &Map, kev: &Value, now: Timestamp, rec: &mut Recorder) -> NvdRecords {
+/// `wanted_kev` names the KEV CVEs to read (an old but whole copy too: an
+/// exact KEV range must not fall back because the download failed), `kev`
+/// is the catalogue that may clear an unreadable record and allow the kept
+/// ranges to be written again: a fresh or downloaded one only, else Null.
+fn nvd_for(
+    issues: &Map,
+    wanted_kev: &Value,
+    kev: &Value,
+    now: Timestamp,
+    rec: &mut Recorder,
+) -> NvdRecords {
     let mut ids: HashSet<String> = HashSet::new();
     for it in issues.values() {
         for s in it.get("sug").and_then(Value::as_array).unwrap_or_default() {
@@ -227,7 +245,7 @@ fn nvd_for(issues: &Map, kev: &Value, now: Timestamp, rec: &mut Recorder) -> Nvd
             }
         }
     }
-    if let Some(e) = kev.get("entries").and_then(Value::as_object) {
+    if let Some(e) = wanted_kev.get("entries").and_then(Value::as_object) {
         ids.extend(e.iter().map(|(k, _)| k.to_string()));
     }
     let to_map = |db: &Db| -> NvdRecords {
@@ -308,9 +326,9 @@ fn nvd_for(issues: &Map, kev: &Value, now: Timestamp, rec: &mut Recorder) -> Nvd
                     "records with versions: {}, NVD copy up to {covered}",
                     records.len()
                 );
-                // Without a tracker copy the CVEs asked about are KEV's
-                // only: the kept records of the tracker's CVEs stay.
-                let saved = if issues.is_empty() {
+                // A partial list must not evict kept ranges needed when
+                // the missing source is available again.
+                let saved = if issues.is_empty() || !kev.get("entries").is_some_and(Value::truthy) {
                     Ok(())
                 } else {
                     crate::namematch::write_atomic(
@@ -1051,114 +1069,74 @@ fn run(
         .backfill_days
         .checked_mul(DAY_MICROS)
         .and_then(|back| now.0.checked_sub(back));
-    if !start.is_some_and(|s| (YEAR_1..YEAR_10000).contains(&s)) {
+    let Some(start) = start.filter(|s| (YEAR_1..YEAR_10000).contains(s)) else {
         return Err(SourceError(format!(
             "a tracker window of {} days does not fit the calendar",
             args.backfill_days
         )));
-    }
-    let mut lines: Vec<String> = Vec::new();
+    };
+    let reconcile_days = first_read
+        .as_ref()
+        .map_or(RECONCILE_DAYS, |c| c.tracker_reconcile_days);
     let walked = {
         let pause = &mut *steps.pause;
-        let mut get = |page: u32, shown: &str| {
+        let mut get = |url: &str, shown: &str| {
             rec.step("nixpkgs tracker", shown);
-            get_json(&format!("{TRACKER_URL}{page}"), 4 << 20, HTTP_TIME)
+            // A page now holds up to 100 expanded issues, ten times as many.
+            http_get(url, 40 << 20, HTTP_TIME, "application/json", true)
         };
         let mut wait = || {
             if !fixtures() {
                 pause(TRACKER_PACE);
             }
         };
-        let mut log = |l: String| lines.push(l);
         let mut walk = Walk {
             get: &mut get,
             pause: &mut wait,
-            log: &mut log,
         };
-        sync_tracker(&mut issues_cache, args.backfill_days, now, &mut walk)
+        sync_tracker(
+            &mut issues_cache,
+            Timestamp(start),
+            now,
+            reconcile_days,
+            &mut walk,
+        )
     };
-    for l in lines {
-        rec.log(&l);
-    }
     issues_cache.insert("schema".into(), Value::from(SCHEMA));
     save_map(&spath("issues.json"), &issues_cache)?;
-    let tracker = walked.and_then(|pages| {
-        let wm = issues_cache
-            .get("watermark")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        let complete = str_of(&wm, "complete_back_to");
-        let back = if complete.is_empty() {
-            str_of(&wm, "partial_back_to")
-        } else {
-            complete
-        };
-        let issues = issues_cache
-            .get("issues")
-            .and_then(Value::as_object)
-            .ok_or_else(|| damaged("the tracker"))?;
-        let mut newest = "";
-        for it in issues.values() {
-            let c = it
-                .get("created")
-                .and_then(Value::as_str)
-                .ok_or_else(|| damaged("the tracker"))?;
-            if c > newest {
-                newest = c;
-            }
+    let issues = issues_cache
+        .remove("issues")
+        .map(as_map)
+        .unwrap_or_default();
+    let tracker_pending = matches!(walked, Ok(Progress::More(_)));
+    match walked {
+        Ok(Progress::More(pages)) => rec.record(
+            "nixpkgs tracker",
+            false,
+            "",
+            &format!("read {pages} pages, will continue in the next run"),
+        ),
+        Ok(Progress::Complete(pages)) => {
+            let back = issues_cache
+                .get("watermark")
+                .and_then(Value::as_object)
+                .map_or("", |m| str_of(m, "complete_back_to"));
+            let count = issues.len();
+            rec.record(
+                "nixpkgs tracker",
+                true,
+                &format!(
+                    "issues: {count}, complete since {}, pages requested: {pages}",
+                    first(back, 10)
+                ),
+                "",
+            )
         }
-        if !newest.is_empty() {
-            let at = parse_iso(newest).ok_or_else(|| damaged("the tracker"))?;
-            if now.0.saturating_sub(at.0).div_euclid(DAY_MICROS) > 14 {
-                return Err(SourceError(format!(
-                    "the newest tracker issue is from {}, the feed has stalled",
-                    first(newest, 10)
-                )));
-            }
-        }
-        if issues.is_empty() {
-            return Err(SourceError(
-                "the tracker answered with an empty list".into(),
-            ));
-        }
-        if complete.is_empty() {
-            return Err(SourceError(format!(
-                "history fetched only back to {}, will continue in the next run",
-                first(back, 10)
-            )));
-        }
-        // Reading old issues again is no reason for a failed row, but a
-        // page it keeps failing on is said.
-        let stuck = wm
-            .get("reread_fails")
-            .and_then(Value::as_i64)
-            .filter(|n| *n > 0)
-            .map_or(String::new(), |n| match n {
-                1 => ", reading older issues again failed in the last run".to_string(),
-                _ => format!(", reading older issues again failed in the last {n} runs"),
-            });
-        let stuck =
-            if wm.get("reread_stepped_over").and_then(Value::as_str) == Some(now.iso().as_str()) {
-                format!("{stuck}, a page of older issues could not be read and was stepped over")
-            } else {
-                stuck
-            };
-        Ok(format!(
-            "issues: {}, complete since {}, pages requested: {pages}{stuck}",
-            issues.len(),
-            first(back, 10)
-        ))
-    });
-    match tracker {
-        Ok(detail) => rec.record("nixpkgs tracker", true, &detail, ""),
         Err(e) => rec.fail("nixpkgs tracker", &e),
     }
-    let issues: Map = issues_cache
-        .get("issues")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
+    // Only a successful walk on an intact copy may discard classifier
+    // answers or CVE records that the tracker no longer names.
+    let tracker_whole = issues_loaded && rec.ok("nixpkgs tracker");
 
     // --- wording of the records, by a classifier when one is set up.
     // Before any matching and without the inventory, on purpose.
@@ -1199,19 +1177,11 @@ fn run(
             on = true;
             threshold = cl.threshold;
             answers_of(&mut wcache);
-            // Whole: read intact, walked back to the target, and looked at today.
-            let whole = issues_loaded
-                && !issues.is_empty()
-                && issues_cache
-                    .get("watermark")
-                    .and_then(|w| w.get("complete_back_to"))
-                    .is_some_and(Value::truthy)
-                && rec.ok("nixpkgs tracker");
             // A defect here costs the step, not the check.
             rec.step("wording check", "asking about new texts\u{2026}");
             CONTAINED.store(true, std::sync::atomic::Ordering::SeqCst);
             let asked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                (steps.wording)(&issues, &cl, &mut wcache, now, whole)
+                (steps.wording)(&issues, &cl, &mut wcache, now, tracker_whole)
             }))
             .unwrap_or_else(|_| Err(crate::classifier::internal_problem()));
             CONTAINED.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1273,15 +1243,6 @@ fn run(
         // Not asked with settings that cannot be read, earlier copies used.
         Err(_) => None,
     };
-    // Whole: read intact, walked back to the target, and looked at today.
-    // Only then may records the tracker no longer names be dropped.
-    let tracker_whole = issues_loaded
-        && !issues.is_empty()
-        && issues_cache
-            .get("watermark")
-            .and_then(|w| w.get("complete_back_to"))
-            .is_some_and(Value::truthy)
-        && rec.ok("nixpkgs tracker");
     let mut records_partial = false;
     match records_on {
         Some(false) => {
@@ -1381,7 +1342,7 @@ fn run(
                     false,
                     "",
                     &format!(
-                        "the local copy was damaged and is being fetched again, until then nothing of the tracker closes ({detail})"
+                        "the local copy is being fetched again (it was damaged, or an earlier version made it), until then nothing of the tracker closes ({detail})"
                     ),
                 );
             } else {
@@ -1417,8 +1378,17 @@ fn run(
     };
 
     // --- KEV
-    let mut kev = load(&spath("kev.json"), Value::Null).filter(|v| !v.is_null());
-    let previous = kev
+    // Three questions apart: is the kept copy whole (its shape), is it
+    // fresh (released within 21 days), and did today's download work. A
+    // whole copy guards the download against a shrunken catalogue and may
+    // raise findings, only a fresh or downloaded one may close or lower.
+    let whole_kev = load(&spath("kev.json"), Value::Null)
+        .filter(|k| crate::kev::check_shape(k, floor(1000)).is_ok());
+    let fresh_kev = whole_kev
+        .as_ref()
+        .is_some_and(|k| crate::kev::check_copy(k, floor(1000), now).is_ok());
+    let mut kev = whole_kev.clone().filter(|_| fresh_kev);
+    let previous = whole_kev
         .as_ref()
         .and_then(|k| k.get("entries"))
         .map_or(0, |e| match e {
@@ -1432,12 +1402,8 @@ fn run(
     // of that copy, never this machine's clock (one running ahead would make
     // the server call a newer catalogue unchanged). Only a copy that passes
     // the checks of a download is asked about.
-    let kept_ok = kev
-        .as_ref()
-        .is_some_and(|k| crate::kev::check_copy(k, floor(1000), now).is_ok());
     let since = kev
         .as_ref()
-        .filter(|_| kept_ok)
         .and_then(|k| k.get("last_modified"))
         .and_then(Value::as_str)
         .filter(|s| crate::http::is_http_date_text(s))
@@ -1496,6 +1462,10 @@ fn run(
         }
         Err(e) => rec.fail("KEV", &e),
     }
+    // KEV good enough to close and lower findings: today's, or a fresh copy.
+    let kev_closes = kev.is_some();
+    // An old but whole copy still raises: an old KEV is still a KEV.
+    let kev_raises = kev.clone().or(whole_kev);
 
     // --- the name-match scan, every 3 days
     let mut vx = load_name_match();
@@ -1526,12 +1496,13 @@ fn run(
     let ran = vx.get("ran").and_then(Value::as_str).and_then(parse_iso);
     let would_be_due = args.name_match == NameMatchMode::Now
         || (args.name_match == NameMatchMode::Auto
-            && ran.is_none_or(|r| {
-                now.0.saturating_sub(r.0).div_euclid(DAY_MICROS) >= NAME_MATCH_EVERY_DAYS
+            && (crate::namematch::needs_whole_download(&cpath("nvd"))
+                || ran.is_none_or(|r| {
+                    now.0.saturating_sub(r.0).div_euclid(DAY_MICROS) >= NAME_MATCH_EVERY_DAYS
                     // dated ahead (the clock went back): due now, not when
                     // the clock catches up
                     || r.0 > now.0.saturating_add(DAY_MICROS)
-            }));
+                })));
     let vx_due = nvd_scan_allowed && would_be_due;
     let resolved = installed
         .as_ref()
@@ -1555,16 +1526,20 @@ fn run(
         if !rec.step(NAME_MATCH_ROW, starting) {
             rec.log(&format!("  {NAME_MATCH_ROW}: {what}"));
         }
-        let scanned = (steps.name_match)(resolved, &mut |stage: &str| {
-            // A stage with its own progress bar (the years) has no room
-            // left on the line for the size: "starting" said it.
-            let text = if first_time && !stage.contains('[') {
-                format!("{stage}, a few hundred MB in all\u{2026}")
-            } else {
-                format!("{stage}\u{2026}")
-            };
-            rec.step(NAME_MATCH_ROW, &text);
-        });
+        let scanned = (steps.name_match)(
+            resolved,
+            kev.as_ref().unwrap_or(&Value::Null),
+            &mut |stage: &str| {
+                // A stage with its own progress bar (the years) has no room
+                // left on the line for the size: "starting" said it.
+                let text = if first_time && !stage.contains('[') {
+                    format!("{stage}, a few hundred MB in all\u{2026}")
+                } else {
+                    format!("{stage}\u{2026}")
+                };
+                rec.step(NAME_MATCH_ROW, &text);
+            },
+        );
         rec.end(NAME_MATCH_ROW);
         match scanned {
             Ok(v) => {
@@ -1636,7 +1611,8 @@ fn run(
     }
 
     // --- EPSS, for the CVEs we could possibly care about
-    let mut epss = load(&spath("epss.json"), Value::Null).filter(|v| !v.is_null());
+    let mut epss =
+        load(&spath("epss.json"), Value::Null).filter(|e| crate::epss::check_copy(e, now).is_ok());
     let mut wanted: HashSet<String> = HashSet::new();
     for it in issues.values() {
         let sugs = it
@@ -1654,7 +1630,7 @@ fn run(
     // KEV's CVEs too, which covers every name match that can count (one
     // counts only with a KEV entry): what is wanted never depends on what is
     // installed, so neither does whether the scores are downloaded again.
-    if let Some(entries) = kev
+    if let Some(entries) = kev_raises
         .as_ref()
         .and_then(|k| k.get("entries"))
         .and_then(Value::as_object)
@@ -1666,7 +1642,6 @@ fn run(
     // leads to the file of the copy, and the copy was made for every CVE
     // wanted now, the copy is today's (a HEAD instead of 3 MB).
     let same_file = epss.as_ref().and_then(|e| {
-        crate::epss::check_copy(e, now).ok()?;
         let source = e.get("source").and_then(Value::as_str)?;
         let asked: HashSet<&str> = e
             .get("asked")
@@ -1828,15 +1803,16 @@ fn run(
                     true,
                 )
             };
-            // Strict privacy: the release of the update wait moves on daily
-            // whatever the findings, so the downloads do not tell whether
-            // something critical or high is open.
+            // While something critical or high is open the release of the
+            // update wait is the exact one, downloaded if need be. Not with
+            // strict privacy: the downloads must not tell that something
+            // serious is open, so the choice there follows the channels only.
             let (dchanged, dresult) = sync_all_delayed(
                 &mut index,
                 &mut store,
                 &labels,
                 days,
-                hot || strict,
+                hot && !strict,
                 &mut net,
                 &mut list_get,
             );
@@ -1960,6 +1936,9 @@ fn run(
     // the copies on disk still name what they named.
     let mut named: BTreeSet<String> = releases_named(&index).into_iter().collect();
     named.extend(pin_releases(&pin_cache));
+    // And what each label had as its newest, while its update wait is on:
+    // the wait takes it when it turns N days old (delayed.rs).
+    named.extend(crate::index::wait_pool(&index));
     for r in &named {
         store.want(r);
     }
@@ -1989,7 +1968,10 @@ fn run(
     let mut kcache =
         as_map(load(&spath("kernel.json"), Value::Object(Map::new())).unwrap_or(Value::Null));
     let mut kwanted: Vec<String> = Vec::new();
-    if let (Some(kev), Some(_)) = (kev.as_ref().filter(|k| k.truthy()), resolved.as_ref()) {
+    if let (Some(kev), Some(_)) = (
+        kev_raises.as_ref().filter(|k| k.truthy()),
+        resolved.as_ref(),
+    ) {
         let entries = kev
             .get("entries")
             .and_then(Value::as_object)
@@ -2045,14 +2027,33 @@ fn run(
             }
             Err(e) => rec.fail("kernel", &e),
         }
+    } else {
+        rec.record(
+            "kernel",
+            false,
+            "",
+            "cannot check kernel records without KEV and system data",
+        );
     }
 
-    // --- matching. Cached copies are used when today's fetch failed: an
-    // old KEV is still a KEV. What is missing entirely cannot be matched.
+    // --- matching. Valid cached copies stand in for failed downloads.
     let mut store: Option<Map> = None;
-    let kev_ok = kev.as_ref().filter(|k| k.truthy());
-    let epss_ok = epss.as_ref().filter(|e| e.truthy());
-    if let (Some(found), Some(kev), Some(epss)) = (installed.as_ref(), kev_ok, epss_ok) {
+    if let Some(found) = installed.as_ref() {
+        // A missing enrichment cannot veto independent positive evidence.
+        // Keep the distinction between missing and a successful empty lookup
+        // for decisions that would retire or downgrade a previous finding.
+        let has_kev = kev_closes;
+        let has_epss = epss.is_some();
+        let empty = |field: &str| {
+            let mut data = Map::new();
+            data.insert(field.into(), Value::Object(Map::new()));
+            Value::Object(data)
+        };
+        let no_kev = empty("entries");
+        let no_epss = empty("scores");
+        let catalogue = kev.as_ref().unwrap_or(&Value::Null);
+        let kev = kev_raises.as_ref().unwrap_or(&no_kev);
+        let epss = epss.as_ref().unwrap_or(&no_epss);
         let inv = &found.inv;
         if index_labels(&index_view).is_empty() {
             rec.record(
@@ -2103,7 +2104,7 @@ fn run(
             rec.pop(NVD_ROW);
             NvdRecords::new()
         } else {
-            nvd_for(&issues, kev, now, rec)
+            nvd_for(&issues, kev, catalogue, now, rec)
         };
         let mut cands = Cands::default();
         let mut notes = Map::new();
@@ -2111,10 +2112,9 @@ fn run(
         let mut judged = BTreeSet::new();
         let mut judged_pairs = BTreeSet::new();
         let mut closed_by_record = BTreeSet::new();
-        // The cached copy is good enough when today's fetch failed, but only
-        // if it was read intact and names resolve properly.
-        let tracker_trust =
-            (issues_loaded || rec.ok("nixpkgs tracker")) && !issues.is_empty() && !records_partial;
+        // A partial rebuild can be read intact on the next run. Until the
+        // walk finishes its silence cannot close an existing finding.
+        let tracker_trust = rec.ok("nixpkgs tracker") && !issues.is_empty() && !records_partial;
         if !issues.is_empty() {
             let (mut t, tn) = match_tracker(
                 &issues,
@@ -2134,6 +2134,11 @@ fn run(
                     lock_newer,
                 },
                 epss_threshold,
+                &crate::matching::Fallback {
+                    old: &old,
+                    kev_missing: !has_kev,
+                    epss_missing: !has_epss,
+                },
             )?;
             let mut held = BTreeSet::new();
             if records_partial {
@@ -2190,14 +2195,17 @@ fn run(
             judged_pairs.extend(held);
             closed_by_record = tn.closed_by_record;
         }
-        can_resolve.insert("tracker".into(), tracker_trust && rec.ok("name check"));
+        can_resolve.insert(
+            "tracker".into(),
+            tracker_trust && rec.ok("name check") && rec.ok("channel index"),
+        );
         let kvalue = Value::Object(kcache.clone());
         let (mut k, legacy) = match_kernel(kev, &kvalue, &kvers, &kwanted, &old, now)?;
         // The kernels of the newest release and the release N days old,
         // only while the update wait is on (delayed.rs).
         kernel_releases(&mut k, &kvalue, &kvers, &index_view);
         cands.extend(k);
-        can_resolve.insert("kernel".into(), rec.ok("kernel"));
+        can_resolve.insert("kernel".into(), has_kev && rec.ok("kernel"));
         notes.insert(
             "kernel_legacy".into(),
             Value::from(i64::try_from(legacy).unwrap_or(i64::MAX)),
@@ -2239,7 +2247,10 @@ fn run(
         can_resolve.insert(
             "name-match".into(),
             nvd_on == Some(false)
-                || (vx.contains_key("hits") && !vx.get("hits").is_some_and(Value::is_null) && ran),
+                || (has_kev
+                    && vx.contains_key("hits")
+                    && !vx.get("hits").is_some_and(Value::is_null)
+                    && ran),
         );
         if nvd_on == Some(false) {
             notes.insert("nvd_off".into(), true.into());
@@ -2257,19 +2268,50 @@ fn run(
         // tracker's to judge, including when its answer is "not affected".
         let mut no_pairs = HashSet::new();
         cover(&cands, &mut no_pairs, &mut covered);
-        // Without a trustworthy tracker copy "not covered" proves nothing, so
-        // no new family finding is made up on such a run.
-        cands.extend(match_families(
+        // Without a trustworthy tracker copy, only an exact match with
+        // positive range evidence may create a new family finding.
+        let families = match_families(
             kev,
             inv,
             &covered,
+            &covered_pairs,
             &old,
             &index_view,
             &nvd,
             tracker_trust,
             now,
-        )?);
-        can_resolve.insert("kev-family".into(), tracker_trust);
+        )?;
+        // A confirmed exact match supersedes just its own name-only lead.
+        let superseded: HashSet<_> = families
+            .iter()
+            .filter_map(|(key, c)| {
+                let id = key.strip_prefix("K:")?;
+                (str_of(&c.data, "confidence") == "nvd-range")
+                    .then(|| format!("V:{id}:{}", str_of(&c.data, "pname")))
+            })
+            .collect();
+        cands = cands.without(|key| superseded.contains(key));
+        cands.extend(families);
+        can_resolve.insert("kev-family".into(), has_kev && tracker_trust);
+        // Without a fresh KEV a kernel, family or name-match candidate made
+        // from an old copy (or from data read only with a fresh one, the NVD
+        // ranges of KEV's CVEs) must not lower the open finding of its key:
+        // it is kept as it was until KEV can be had. Tracker candidates carry
+        // what is missing over per CVE instead (`matching::Fallback`).
+        let held: BTreeSet<String> = if has_kev {
+            BTreeSet::new()
+        } else {
+            cands
+                .iter()
+                .filter(|(key, _)| !key.starts_with("T:"))
+                .filter_map(|(key, c)| {
+                    let f = old.get(key)?.as_object()?;
+                    (str_of(f, "state") == "open"
+                        && rank(str_of(&c.data, "level")) < rank(str_of(f, "level")))
+                    .then(|| key.to_string())
+                })
+                .collect()
+        };
         let mut roots: Vec<String> = found.resolved.keys().cloned().collect();
         roots.sort();
         let mut seen = Seen::from_env();
@@ -2282,6 +2324,7 @@ fn run(
             &mut st,
             &cands,
             &can_resolve,
+            &held,
             &now_s,
             inv,
             &found.tops,
@@ -2319,7 +2362,7 @@ fn run(
         }
         store = Some(st);
     } else {
-        rec.log("  matching skipped: no package list, KEV or EPSS");
+        rec.log("  matching skipped: no package list");
     }
 
     // The name match runs every few days, so one failed run does not make a
@@ -2339,20 +2382,23 @@ fn run(
                     && now.0.saturating_sub(r.0).div_euclid(DAY_MICROS)
                         < NAME_MATCH_EVERY_DAYS.saturating_mul(2)
             });
-    let sources_ok = CRITICAL_SOURCES.iter().all(|n| rec.ok(n)) && !rec.has("settings");
+    let sources_ok = CRITICAL_SOURCES
+        .iter()
+        .all(|n| rec.ok(n) || (tracker_pending && *n == "nixpkgs tracker"))
+        && !rec.has("settings");
     // A source that failed, as opposed to a check still catching up (the
     // first tracker window, a records copy being rebuilt, the first NVD
-    // download): only failures make the retries wait longer. A name match
+    // download or one for a new reduction): only failures make the retries wait longer. A name match
     // too old with a whole NVD copy at hand is a scan that keeps failing
     // (the NVD down, packages without a derivation file here), not the first
     // download: retried at every tick, it asked every other source again
     // every three hours.
-    let nvd_catching_up = name_match_fresh || crate::namematch::never_downloaded(&cpath("nvd"));
+    let nvd_catching_up = name_match_fresh || crate::namematch::needs_whole_download(&cpath("nvd"));
     rec.status.insert(
         "sources_failed".into(),
         Value::Bool(!sources_ok || !nvd_catching_up),
     );
-    let full = sources_ok && !records_partial && name_match_fresh;
+    let full = sources_ok && !tracker_pending && !records_partial && name_match_fresh;
     if full {
         rec.status
             .insert("last_success".into(), now_s.as_str().into());

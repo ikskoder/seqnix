@@ -67,8 +67,9 @@ pub const NVD_BASE: &str = "https://nvd.nist.gov/feeds/json/cve/2.0/";
 pub const FIRST_YEAR: i64 = 2002;
 
 /// Bumped when the reduction keeps something new: the copy is then fetched
-/// again, never read as "that field is empty".
-pub const REDUCTION: i64 = 1;
+/// again, never read as "that field is empty". 2: the place of each node
+/// (`nvdscan::nvd::Place`).
+pub const REDUCTION: i64 = 2;
 
 /// A full download at least this often, against changes that do not show
 /// in `modified` (a record whose `lastModified` did not move).
@@ -889,6 +890,20 @@ pub fn never_downloaded(cache: &Path) -> bool {
         .is_none_or(|v| v.get("full_at").and_then(Value::as_str).is_none())
 }
 
+/// True when the copy must be downloaded whole before a scan can use it:
+/// never downloaded, or made by a reduction other than this build's (it is
+/// fetched again, never read as "the new field is empty"). The scan is then
+/// due at once, and a check waiting for it is catching up, not failing.
+pub fn needs_whole_download(cache: &Path) -> bool {
+    let copy = Copy {
+        dir: cache.to_path_buf(),
+    };
+    load_json(&copy.state(), Value::Null).ok().is_none_or(|v| {
+        v.get("full_at").and_then(Value::as_str).is_none()
+            || v.get("reduction").and_then(Value::as_i64) != Some(REDUCTION)
+    })
+}
+
 /// Removes the copy, for the setting `nvd` switched off: only the files
 /// this module writes, never anything else in the directory, and nothing at
 /// all when `dir` is not a real directory (a link may lead anywhere).
@@ -1438,18 +1453,21 @@ mod tests {
                         data: Vec::new(),
                         url: url.into(),
                         last_modified: String::new(),
+                        date: None,
                     },
                     Some(d) => Resp {
                         status: 200,
                         data: d.clone(),
                         url: url.into(),
                         last_modified: String::new(),
+                        date: None,
                     },
                     None => Resp {
                         status: 404,
                         data: Vec::new(),
                         url: url.into(),
                         last_modified: String::new(),
+                        date: None,
                     },
                 })
             };
@@ -1668,7 +1686,9 @@ mod tests {
         assert!(w.run(0).is_ok());
         let state = w.dir.join("cache").join("state.json");
         let text = std::fs::read_to_string(&state).unwrap_or_default();
-        let _ = std::fs::write(&state, text.replace("\"reduction\":1", "\"reduction\":0"));
+        let now = format!("\"reduction\":{REDUCTION}");
+        let older = format!("\"reduction\":{}", REDUCTION.saturating_sub(1));
+        let _ = std::fs::write(&state, text.replace(&now, &older));
         let good = w.feeds.get("2010").cloned().unwrap_or_default();
         w.feeds.insert("2010".into(), b"500".to_vec());
         w.modified(1, &[]);
@@ -1677,10 +1697,7 @@ mod tests {
         assert!(w.run(1).is_ok());
         assert_eq!(years_asked(&w), 17);
         let after = std::fs::read_to_string(&state).unwrap_or_default();
-        assert!(
-            after.contains("\"reduction\":1") && !after.contains("round"),
-            "{after}"
-        );
+        assert!(after.contains(&now) && !after.contains("round"), "{after}");
     }
 
     #[test]

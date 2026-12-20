@@ -201,11 +201,15 @@ pub fn ranges_from_value(v: &Value) -> Result<Vec<Range>, SourceError> {
         .ok_or_else(bad)?
         .iter()
         .map(|r| match r.as_array() {
-            Some([Value::String(lo), Value::String(hi), Value::String(kind)]) => Ok(Range {
-                lo: lo.clone(),
-                hi: hi.clone(),
-                kind: if kind == "lt" { Kind::Lt } else { Kind::Le },
-            }),
+            Some([Value::String(lo), Value::String(hi), Value::String(kind)])
+                if matches!(kind.as_str(), "lt" | "le") && kernel_version_ok(lo) =>
+            {
+                Ok(Range {
+                    lo: lo.clone(),
+                    hi: hi.clone(),
+                    kind: if kind == "lt" { Kind::Lt } else { Kind::Le },
+                })
+            }
             _ => Err(bad()),
         })
         .collect()
@@ -277,7 +281,7 @@ pub fn sync_kernel(
         })
         .map(|(cve, _)| cve.to_string())
         .collect();
-    if !cache.contains_key("records") {
+    if !matches!(cache.get("records"), Some(Value::Object(_))) {
         cache.insert("records".into(), Value::Object(Map::new()));
     }
     let now_s = now.iso();
@@ -293,33 +297,32 @@ pub fn sync_kernel(
     let mut first = true;
     for (place, cve) in sorted.iter().enumerate() {
         let recs = cache
-            .get("records")
-            .and_then(Value::as_object)
+            .get_mut("records")
+            .and_then(Value::as_object_mut)
             .ok_or_else(damaged)?;
-        let rec = recs.get(cve.as_str());
-        let mut refetch = rec.is_none();
-        // Young enough to stand in when reading it again fails.
-        let mut usable = false;
-        // An empty record counts as no record.
-        if let Some(rec) = rec.filter(|r| r.as_object().is_none_or(|m| !m.is_empty())) {
-            let rec_map = rec.as_object().ok_or_else(damaged)?;
-            let age = hours_since(rec_map.get("fetched"), now);
-            let http = rec_map.get("http").ok_or_else(damaged)?.as_i64();
-            // A record dated ahead of the clock is read again.
-            let again_after = if http == Some(404) {
+        // Never let a malformed or expired record stand in when a refresh
+        // fails. The matcher reads this same map even on partial checks.
+        let kept_record = recs.get(cve).and_then(|rec| {
+            let age = hours_since(rec.get("fetched"), now)?;
+            let http = rec.get("http")?.as_i64()?;
+            if !(0..KEPT_HOURS).contains(&age) || !matches!(http, 200 | 404) {
+                return None;
+            }
+            ranges_from_value(rec.get("ranges")?).ok()?;
+            Some((age, http))
+        });
+        let usable = kept_record.is_some();
+        if let Some((age, http)) = kept_record {
+            let again_after = if http == 404 {
                 ASK_404_AGAIN_HOURS
             } else {
                 REREAD_HOURS
             };
-            refetch = age.is_none_or(|a| !(0..again_after).contains(&a));
-            if http == Some(200) {
-                ranges_from_value(rec_map.get("ranges").ok_or_else(damaged)?)?;
+            if age < again_after {
+                continue;
             }
-            usable = matches!(http, Some(200 | 404))
-                && age.is_some_and(|a| (0..KEPT_HOURS).contains(&a));
-        }
-        if !refetch {
-            continue;
+        } else {
+            recs.remove(cve);
         }
         if in_a_row >= GIVE_UP_AFTER {
             if usable {
@@ -357,9 +360,7 @@ pub fn sync_kernel(
         r.insert("http".into(), Value::from(http));
         r.insert("ranges".into(), ranges);
         r.insert("fetched".into(), now_s.as_str().into());
-        if let Some(recs) = cache.get_mut("records").and_then(Value::as_object_mut) {
-            recs.insert(cve.clone(), Value::Object(r));
-        }
+        recs.insert(cve.clone(), Value::Object(r));
     }
     cache.insert("schema".into(), Value::from(crate::kev::SCHEMA));
     let recs = cache

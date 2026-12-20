@@ -1,8 +1,10 @@
 //! nvdscan: the name-match scan of vulnix 1.12.4, without vulnix.
 //!
 //! A package (a `.drv` file) is matched against the NVD by product name and
-//! version, as vulnix does it: the vendor and the AND/OR logic of a CPE
-//! configuration are ignored, so a hit is a lead to check, never proof.
+//! version, as vulnix does it: the vendor is ignored, and of the AND/OR
+//! logic of a CPE configuration only where it applies is kept (a node about
+//! other systems is no hit, `nvd::Place`), so a hit is a lead to check,
+//! never proof.
 //! CVEs named in the package's patches count as fixed.
 //!
 //! The crate does no input or output of its own: the caller downloads and

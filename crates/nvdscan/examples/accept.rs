@@ -1,11 +1,13 @@
 // The acceptance run against vulnix: feeds (packed .json.gz, unpacked by
 // gzip), the closure as `path<TAB>drv file name` lines (`-` for none), the
 // directory holding those .drv files. Prints `name<TAB>CVE CVE...` per hit,
-// as vulnix's JSON output gives name and affected_by.
+// as vulnix's JSON output gives name and affected_by, scanned as vulnix
+// scans; the count of hits the places of the nodes leave out goes to
+// stderr.
 use nvdscan::Error;
-use nvdscan::drv::{package, parse_env};
+use nvdscan::drv::{package_as_vulnix as package, parse_env};
 use nvdscan::feed::{Pieces, read_feed};
-use nvdscan::nvd::{Db, Replace, scan};
+use nvdscan::nvd::{Db, Replace, scan, scan_as_vulnix};
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 
@@ -82,11 +84,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     listed.sort();
     listed.dedup();
     std::fs::write(pkgs_out, listed.join("\n") + "\n")?;
-    let hits = scan(&db, &packages)?;
+    let hits = scan_as_vulnix(&db, &packages)?;
+    let placed: usize = scan(&db, &packages)?.iter().map(|h| h.cves.len()).sum();
+    let all: usize = hits.iter().map(|h| h.cves.len()).sum();
     eprintln!(
-        "{} packages, {} hits, {:?}",
+        "{} packages, {} hits, {} package-CVE pairs left out for being about other systems, {:?}",
         packages.len(),
         hits.len(),
+        all.saturating_sub(placed),
         started.elapsed()
     );
     let mut out = std::io::stdout().lock();

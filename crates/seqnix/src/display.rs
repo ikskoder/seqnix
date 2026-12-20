@@ -65,6 +65,19 @@ fn level_color(level: &str) -> &'static str {
     }
 }
 
+/// What a finding is, in words. A KEV entry matched to one package by name
+/// shares the type "advisory" with the engine families, but it is no family:
+/// it says so (openssh once read "a program family is being exploited").
+pub fn finding_type_text(f: &Map) -> Result<Option<&'static str>, SourceError> {
+    let t = req_str(f, "type")?;
+    if t == "advisory" && !is_family(f)? {
+        return Ok(Some(
+            "exploited vulnerability, the installed version could not be checked: check it by hand",
+        ));
+    }
+    Ok(type_text(t))
+}
+
 pub fn type_text(t: &str) -> Option<&'static str> {
     Some(match t {
         "exploited" => "exploited vulnerability in an installed package",
@@ -332,6 +345,44 @@ impl View<'_> {
     }
 }
 
+/// A source row that only the settings can fix: the row `settings`, or an
+/// error in the tool's own words that names the settings ("check its name
+/// in the settings", "set channels in the settings", "classifier.key_file
+/// in the settings"). Running the check again does not help it.
+pub fn fix_in_settings(name: &str, row: &Map) -> bool {
+    !row.get("ok").is_some_and(Value::truthy)
+        && (name == "settings"
+            || row
+                .get("error")
+                .and_then(Value::as_str)
+                .is_some_and(|e| e.contains("in the settings")))
+}
+
+/// The warnings for the rows of the last check that wait for the settings,
+/// `settings` itself left out (`config_problem` says that one from the
+/// file as it is now). Said at the top: the row alone was easy to miss while
+/// the last full check was still recent.
+fn settings_warnings(status: &Map) -> Vec<String> {
+    let Some(src) = status.get("sources").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    src.iter()
+        .filter(|(name, _)| *name != "settings")
+        .filter_map(|(name, row)| {
+            let row = row.as_object().filter(|r| fix_in_settings(name, r))?;
+            let err = row.get("error").and_then(Value::as_str).unwrap_or_default();
+            let full = if crate::check::CRITICAL_SOURCES.contains(&name) {
+                " No check is full until the settings are fixed."
+            } else {
+                ""
+            };
+            Some(format!(
+                "at the last check, {name} could not be read: {err}.{full}"
+            ))
+        })
+        .collect()
+}
+
 /// `config_problem()`.
 fn config_problem() -> Option<String> {
     crate::config::config_problem()
@@ -443,13 +494,13 @@ pub fn level_help(level: &str) -> Option<&'static str> {
             "Attackers are using this vulnerability right now, or the package contains harmful code, and the version on this computer is affected. You get a notification, and a reminder every week until it is gone. Update now."
         }
         "high" => {
-            "Serious, but one thing is not proven. Either attackers are using the vulnerability and the tool cannot tell whether your version has it, or your version has it and attacks are expected soon. You get one notification. Open the finding to see what to do."
+            "Serious, but one thing is not proven. Either attackers are using the vulnerability and the tool cannot tell whether your version has it, or your version has it and attacks are expected soon, or the description sounds like harmful code was put into the package but this is not confirmed. You get one notification. Open the finding to see what to do."
         }
         "watch" => {
             "A real vulnerability that nobody is known to be using yet. It is listed because the program handles data from the internet, because attacks are likely soon, or because NixOS marks the installed version as insecure. No notification."
         }
         "info" => {
-            "Other known vulnerabilities in installed programs. Nobody is known to be using them and attacks are not expected soon. No notification, hidden until you turn this level on."
+            "Other known vulnerabilities in installed programs. Nobody is known to be using them and attacks are not expected soon. No notification."
         }
         _ => return None,
     })
@@ -473,7 +524,7 @@ pub const LABEL_HELP: [(&str, &str); 12] = [
     ),
     (
         "possible malicious code",
-        "The description of the problem sounds like harmful code was put into the package, but this is not confirmed. Read the links before you decide.",
+        "The description of the problem sounds like harmful code was put into the package, but this is not confirmed. Read the links before you decide. Without the optional wording check in the settings, a match of the built-in words is always shown like this, never as confirmed.",
     ),
     (
         "an update fixes it",
@@ -575,7 +626,15 @@ pub fn fix_summary(f: &Map) -> Result<Option<String>, SourceError> {
     // versions, never judged "not affected".
     if source.as_str() != Some("kev-family")
         && rows.iter().any(|r| {
-            cell(r, 2).as_str() == Some("unaffected") && !have.iter().any(|h| py_eq(h, &cell(r, 1)))
+            cell(r, 2).as_str() == Some("unaffected")
+                && !have.is_empty()
+                && cell(r, 1).as_str().is_some_and(|tip| {
+                    have.iter().all(|h| {
+                        h.as_str().is_some_and(|v| {
+                            crate::version::holds(tip, crate::version::Op::Gt, v) == Some(true)
+                        })
+                    })
+                })
         })
     {
         return Ok(Some("an update fixes it".into()));
@@ -644,9 +703,7 @@ fn what_cell(f: &Map) -> Result<String, SourceError> {
     let cves = cve_ids(f)?;
     let first = match cves.first() {
         Some(c) => c.clone(),
-        None => type_text(req_str(f, "type")?)
-            .unwrap_or_default()
-            .to_string(),
+        None => finding_type_text(f)?.unwrap_or_default().to_string(),
     };
     Ok(if cves.len() > 1 {
         format!("{first} +{}", cves.len().saturating_sub(1))
@@ -935,6 +992,10 @@ fn status_lines(v: &mut View, short: bool) -> Result<i32, SourceError> {
         let line = v.color(&format!("WARNING: {problem}"), "33");
         v.say(&line);
     }
+    for w in settings_warnings(status) {
+        let line = v.color(&format!("WARNING: {w}"), "33");
+        v.say(&line);
+    }
     let last = status.get("last_success");
     let no_check = last.and_then(Value::as_str).and_then(parse_iso).is_none();
     let mut head = format!(
@@ -1129,6 +1190,9 @@ fn brief_lines(v: &mut View, st: &State) -> Result<(), SourceError> {
     v.say("seqnix (about the system as it is now, not about this update):");
     if let Some(problem) = config_problem() {
         v.say(&format!("  WARNING: {problem}"));
+    }
+    for w in settings_warnings(status) {
+        v.say(&format!("  WARNING: {w}"));
     }
     if v.age_over_stale(last) {
         let line = format!(
@@ -1541,6 +1605,18 @@ pub fn confidence_of(f: &Map) -> Result<(String, String), SourceError> {
     Ok((conf, text))
 }
 
+/// The tracker's word for a GitHub issue's state, in plain words. A word
+/// not known here is "?": the tracker may add states.
+fn github_state(word: &str) -> &'static str {
+    match word {
+        "ISSUE_OPENED" => "open",
+        "ISSUE_COMPLETED" => "closed as completed",
+        "ISSUE_NOT_PLANNED" => "closed as not planned",
+        "ISSUE_DUPLICATE" => "closed as a duplicate",
+        _ => "?",
+    }
+}
+
 /// (label, address, note). Addresses are built from checked ids on fixed
 /// hosts, never taken from a feed.
 pub fn finding_links(v: &View, f: &Map) -> Result<Vec<(String, String, String)>, SourceError> {
@@ -1570,16 +1646,12 @@ pub fn finding_links(v: &View, f: &Map) -> Result<Vec<(String, String, String)>,
             _ => None,
         }
     {
-        let mut states = Vec::new();
-        if let Some(s) = refs.get("gh_state").filter(|s| s.truthy()) {
-            for x in s.as_array().ok_or_else(damaged)? {
-                states.push(x.as_str().ok_or_else(damaged)?.to_string());
-            }
-        }
-        let state = if states.join("/").is_empty() {
-            "?".to_string()
-        } else {
-            states.join("/")
+        // A list is what copies made by older builds hold: always empty
+        // against the real tracker, which sends one word.
+        let state = match refs.get("gh_state") {
+            Some(Value::String(s)) => github_state(s),
+            None | Some(Value::Null | Value::Array(_)) => "?",
+            Some(_) => return Err(damaged()),
         };
         links.push((
             format!("issue #{n}"),
@@ -1640,6 +1712,19 @@ pub struct InstalledRow {
     /// null when unknown (not computed for this finding, or nix-store could
     /// not say).
     pub users: Value,
+    /// The services that pull this version in: a list, or null when
+    /// unknown (also in an answer older than services, and beside
+    /// "system-wide").
+    pub services: Value,
+}
+
+/// A stored answer about services: a list of names, or null.
+pub fn services_value_ok(u: &Value) -> bool {
+    match u {
+        Value::Null => true,
+        Value::Array(a) => a.iter().all(|x| x.as_str().is_some()),
+        _ => false,
+    }
 }
 
 /// A stored answer about users: a list of names, "system-wide", or null.
@@ -1701,6 +1786,10 @@ pub fn installed_rows(f: &Map) -> Result<Vec<InstalledRow>, SourceError> {
         None | Some(Value::Null) => None,
         Some(v) => Some(obj(v)?),
     };
+    let services_by_version = match f.get("version_services") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(obj(v)?),
+    };
     let mut out = Vec::new();
     for i in req_list(f, "installed")? {
         let i = obj(i)?;
@@ -1729,12 +1818,18 @@ pub fn installed_rows(f: &Map) -> Result<Vec<InstalledRow>, SourceError> {
             Some(u) if users_value_ok(u) => u.clone(),
             Some(_) => return Err(damaged()),
         };
+        let services = match services_by_version.and_then(|m| m.get(&format!("{name} {version}"))) {
+            None => Value::Null,
+            Some(u) if services_value_ok(u) => u.clone(),
+            Some(_) => return Err(damaged()),
+        };
         out.push(InstalledRow {
             name,
             version,
             verdict,
             place,
             users,
+            services,
         });
     }
     Ok(out)
@@ -1789,6 +1884,42 @@ fn names_text(u: &[Value], limit: usize) -> String {
     )
 }
 
+/// No program and no service (or, in an answer older than services, no
+/// program) uses it.
+pub fn nobody(users: &Value, services: &Value) -> bool {
+    users.as_array().is_some_and(|a| a.is_empty())
+        && services.as_array().is_none_or(|a| a.is_empty())
+}
+
+/// The programs and the services that use a version, in words: "firefox,
+/// thunderbird, and the background service open-webui.service". Services
+/// are null in an answer older than them, so "no program" is all it can
+/// say then.
+pub fn used_by_text(users: &Value, services: &Value) -> String {
+    let Value::Array(programs) = users else {
+        return match users {
+            Value::String(_) => "a system library, almost everything".into(),
+            _ => "not known".into(),
+        };
+    };
+    let svcs = services.as_array().filter(|a| !a.is_empty()).map(|a| {
+        format!(
+            "the background service{} {}",
+            if a.len() > 1 { "s" } else { "" },
+            names_text(a, 14)
+        )
+    });
+    match (programs.is_empty(), svcs) {
+        (true, None) if services.as_array().is_some() => {
+            "no program or background service found that uses it".into()
+        }
+        (true, None) => "no direct users found among the installed programs".into(),
+        (true, Some(s)) => s,
+        (false, None) => names_text(programs, 14),
+        (false, Some(s)) => format!("{}, and {s}", names_text(programs, 14)),
+    }
+}
+
 /// "Used by" from the users per version: only the versions that are
 /// affected or unknown (the ones a person has to act on). None when the
 /// finding has no users per version (an older history, or a source that
@@ -1802,27 +1933,13 @@ pub fn used_by_per_version(f: &Map, rows: &[InstalledRow]) -> Option<String> {
         return None;
     }
     let tracker = f.get("source").and_then(Value::as_str) == Some("tracker");
-    let text = |u: &Value| -> String {
-        match u {
-            Value::String(_) => "a system library, almost everything".into(),
-            Value::Array(a) if a.is_empty() => {
-                "no direct users found among the installed programs".into()
-            }
-            Value::Array(a) => names_text(a, 14),
-            _ => "not known".into(),
-        }
-    };
     if let [only] = live.as_slice() {
-        if !tracker && only.users.as_array().is_some_and(|a| a.is_empty()) {
+        if !tracker && nobody(&only.users, &only.services) {
             return Some(String::new());
         }
-        return Some(text(&only.users));
+        return Some(used_by_text(&only.users, &only.services));
     }
-    if !tracker
-        && live
-            .iter()
-            .all(|r| r.users.as_array().is_some_and(|a| a.is_empty()))
-    {
+    if !tracker && live.iter().all(|r| nobody(&r.users, &r.services)) {
         return Some(String::new());
     }
     let one_name = live
@@ -1836,7 +1953,7 @@ pub fn used_by_per_version(f: &Map, rows: &[InstalledRow]) -> Option<String> {
                 } else {
                     format!("{} {}", r.name, r.version)
                 };
-                format!("{label}: {}", text(&r.users))
+                format!("{label}: {}", used_by_text(&r.users, &r.services))
             })
             .collect::<Vec<_>>()
             .join(" · "),
@@ -1971,7 +2088,10 @@ pub fn card_lines(
     ));
     out.push(format!("{b}State: {st_text}"));
     let ftype = req_str(f, "type")?;
-    out.push(format!("{b}Type: {}", type_text(ftype).unwrap_or(ftype)));
+    out.push(format!(
+        "{b}Type: {}",
+        finding_type_text(f)?.unwrap_or(ftype)
+    ));
     if let Some(fam) = f.get("family").filter(|x| x.truthy()) {
         out.push(format!("{b}Family: {}", py_str(fam)?));
     }
@@ -2054,32 +2174,14 @@ pub fn card_lines(
             out.push(format!("{b}Used by: {text}"));
         }
     } else {
-        match f.get("users") {
-            Some(Value::String(s)) if s == "system-wide" => {
-                out.push(format!("{b}Used by: a system library, almost everything"));
-            }
-            Some(u) if u.truthy() => {
-                let u = u.as_array().ok_or_else(damaged)?;
-                let mut names = Vec::new();
-                for x in u.iter().take(14) {
-                    names.push(x.as_str().ok_or_else(damaged)?.to_string());
-                }
-                out.push(format!(
-                    "{b}Used by: {}{}",
-                    names.join(", "),
-                    if u.len() > 14 {
-                        format!(" and {} more", u.len().saturating_sub(14))
-                    } else {
-                        String::new()
-                    }
-                ));
-            }
-            Some(u) if !u.is_null() && req(f, "source")?.as_str() == Some("tracker") => {
-                out.push(format!(
-                    "{b}Used by: no direct users found among the installed programs"
-                ));
-            }
-            _ => {}
+        let users = f.get("users").cloned().unwrap_or(Value::Null);
+        let services = f.get("services").cloned().unwrap_or(Value::Null);
+        if !users_value_ok(&users) || !services_value_ok(&services) {
+            return Err(damaged());
+        }
+        let tracker = req(f, "source")?.as_str() == Some("tracker");
+        if !users.is_null() && (tracker || !nobody(&users, &services)) {
+            out.push(format!("{b}Used by: {}", used_by_text(&users, &services)));
         }
     }
     for (label, _release, rows) in latest_rows(f)? {

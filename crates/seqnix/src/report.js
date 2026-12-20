@@ -19,8 +19,9 @@ function nowMs() { return D.demo ? Date.parse(D.generated) : Date.now(); }
 var EPSS_PCT = String(Math.round(D.epss_threshold * 1000) / 10);
 var LEVELS = ['critical', 'high', 'watch', 'info'];
 var RANK = {critical: 0, high: 1, watch: 2, info: 3};
-var view = {levels: {critical: true, high: true, watch: true, info: false}, open: {}, hidden: false, sources: false, more: {},
-  tab: 'vulns', openApp: {}};
+// The levels shown when the page opens: the settings' report_levels.
+var view = {levels: {}, open: {}, hidden: false, sources: false, more: {}, tab: 'vulns', openApp: {}};
+LEVELS.forEach(function (l) { view.levels[l] = (D.levels_shown || []).indexOf(l) >= 0; });
 
 function plural(n, one, many) { return n + ' ' + (n === 1 ? one : many); }
 function cap(t) { return t ? t.charAt(0).toUpperCase() + t.slice(1) : ''; }
@@ -247,7 +248,14 @@ function header() {
   // Sources that stay unread until the settings say something: running the
   // check again does not help them, so the banner says what does.
   var unset = D.sources.filter(function (s) { return !s.ok && s.fix_in_settings; }).map(function (s) { return s.name; });
-  if (age === null || age > D.stale_days) {
+  if (age !== null && unset.length) {
+    // A row that waits for the settings: the check goes on failing it until
+    // they are fixed, whether the last full check is recent or days old.
+    var needed = D.sources.some(function (s) { return !s.ok && s.fix_in_settings && s.needed; });
+    out.push(h('div.banner', {role: 'alert'}, unset.join(', ') + (unset.length > 1 ? ' wait' : ' waits') + ' for your settings (see below). '
+      + (needed ? 'Until they are fixed, no check is full, and ' : 'Until they are fixed, ') + 'running the check again does not change that.'
+      + (age > D.stale_days ? ' The last full check was ' + Math.floor(age) + ' days ago, and an empty list below does not mean the system is safe.' : '')));
+  } else if (age === null || age > D.stale_days) {
     out.push(h('div.banner', {role: 'alert'}, age === null && unset.length
       ? 'No check has read every source yet: ' + unset.join(', ') + (unset.length > 1 ? ' wait' : ' waits') + ' for your settings (see below). '
         + 'Until they are set, no check is full, running it again does not change that, and an empty list below does not mean the system is safe.'
@@ -360,7 +368,10 @@ function names(f) {
   f.versions.forEach(function (v) { seen[v.name] = true; });
   return Object.keys(seen);
 }
-function oneName(f) { var n = names(f); return n.length === 1 ? n[0] : ''; }
+// The one package a finding is about, or '' when there are several. A
+// family finding is about the engine, never about the one program here that
+// carries it: its programs are always named and it has no package page.
+function oneName(f) { var n = names(f); return !f.family && n.length === 1 ? n[0] : ''; }
 // A program's name, linked to its search on search.nixos.org.
 // A program's name. When the view by program lists it, a click shows it
 // there, opened (its row has the link to search.nixos.org); otherwise it is
@@ -483,7 +494,11 @@ var LINE_HELP = {
     'For a program that carries its own copy of an engine (Chromium in a browser or an app), compare the engine version inside the program, not the program’s own version. NVD is never used to say a version is safe.']
 };
 
-function rowName(f) { return oneName(f) || f.pkg; }
+function rowName(f) {
+  if (!f.family) return oneName(f) || f.pkg;
+  var n = names(f);
+  return [f.family_name, n.length ? h('span.mut.infam', null, n.length === 1 ? 'in ' + n[0] : 'in ' + n.length + ' programs') : null];
+}
 
 function riskBits(c) {
   var bits = [h('span.cve', null, ext('', cveHref(c.id), 'Open the CVE record', c.id))];
@@ -513,13 +528,21 @@ function versionsBlock(f) {
     var show = multi && r.name !== last;
     last = r.name;
     var u = r.users;
+    // Services are null in an answer older than them: "no program" is all
+    // that answer can say.
+    var svc = Array.isArray(u) && Array.isArray(r.services) ? r.services : [];
     var label = u === 'system-wide' ? 'a system library, almost everything uses it'
-      : !Array.isArray(u) ? (anyUsers ? 'users not known' : '') : !u.length ? 'no direct users found' : 'used by:';
+      : !Array.isArray(u) ? (anyUsers ? 'users not known' : '')
+      : u.length ? 'used by:'
+      : svc.length ? (svc.length > 1 ? 'used by the background services:' : 'used by the background service:')
+      : Array.isArray(r.services) ? 'no program or background service found' : 'no direct users found';
     return [multi ? h('span.iname', null, show ? ext('', pkgHref(r.name), 'Look up ' + r.name + ' on search.nixos.org', r.name) : null) : null,
       h('span.vnum', null, vv(r.version)),
       h('span.ver.' + r.verdict, null, VERDICT[r.verdict] || r.verdict),
       h('span.vusers.' + r.verdict, null, r.where ? h('span.mut', null, r.where) : null, label ? h('span', null, label) : null,
-        Array.isArray(u) ? u.map(appChip) : null)];
+        Array.isArray(u) ? u.map(appChip) : null,
+        svc.length && u.length ? h('span.mut', null, svc.length > 1 ? 'and the background services:' : 'and the background service:') : null,
+        svc.map(function (name) { return h('span.app', {title: 'A service the system runs in the background'}, name); }))];
   });
   var more = null;
   if (nHidden || view.more[f.id]) {
@@ -734,8 +757,8 @@ function waitTable(f, c, multi, tally) {
 // the other notes (a reboot, the kernel) stay. A badge in the colours of
 // the channel names.
 var WAIT_HEAD = {
-  all: ['unaffected', 'An update fixes it', 'Every release in the tables, the newest with and without lag, in every channel, has versions without this vulnerability.'],
-  part: ['unknown', 'An update fixes it partly', 'Some releases or version lines in the tables still have the vulnerability: see which.'],
+  all: ['unaffected', 'All listed versions are unaffected', 'Check the version numbers before switching. A channel can offer an older version than the one installed.'],
+  part: ['unknown', 'Some listed versions are unaffected', 'Check which releases have an unaffected version and whether it is newer than the one installed.'],
   none: ['affected', 'An update does not fix it', 'Every release in the tables still has an affected version.'],
   unclear: ['unknown', 'Not clear whether an update fixes it', 'For some versions in the tables there is no clear answer, and none is fixed.']
 };
@@ -909,8 +932,8 @@ function copyButton(what, fs) {
 var AVR = {N: 0, A: 1, L: 2, P: 3};
 var AV_SHORT = {N: 'from the internet', A: 'from the local network', L: 'local access or a file', P: 'physical access'};
 var FIX_WORDS = {
-  all: ['unaffected', 'update fixes it', 'The newest release of every channel, with and without lag, has a fixed version of what this program uses.'],
-  part: ['unknown', 'update fixes some', 'Some releases or some of what this program uses still have the vulnerability.'],
+  all: ['unaffected', 'unaffected versions available', 'Every matched release offers an unaffected version of what this program uses. It may be older than the installed version.'],
+  part: ['unknown', 'some unaffected versions', 'Check the releases and version lines for what this program uses.'],
   none: ['affected', 'no fix yet', 'No release of your channels has a fixed version of what this program uses.'],
   unclear: ['unknown', 'not clear', 'For some versions there is no clear answer, and none is fixed.']
 };
@@ -1022,10 +1045,10 @@ function openFinding(id) {
 function appCard(p) {
   var rows = p.hits.map(function (x) {
     var f = x.f;
-    var vers = x.vers.map(function (v) { return (names(f).length > 1 ? v.name + ' ' : '') + vv(v.version); }).join(', ');
+    var vers = x.vers.map(function (v) { return (oneName(f) ? '' : v.name + ' ') + vv(v.version); }).join(', ');
     // The same columns as the program's row above: level, package, what, and the finding's number.
     return h('div.afrow', null, h('span', null, h('span.lvl.' + f.level, null, f.level_label)),
-      h('span', null, h('span.pkg', null, rowName(f)), h('span.mut.avers', null, vers)),
+      h('span', null, h('span.pkg', null, f.family ? f.family_name : rowName(f)), h('span.mut.avers', null, vers)),
       h('span', null, h('span.abits', null, avBadge(x.av), exploited(f) ? badge('hot', 'exploited') : null, fixBadge(x.fix)),
         h('span.mut.small.awhy', null, sentence(f.type))),
       h('span', null, h('button.small', {type: 'button', id: appId(p) + '-' + f.id, title: 'Show ' + f.id + ' with all its details',
@@ -1089,15 +1112,28 @@ function tabs() {
 }
 
 // ── The page ────────────────────────────────────────────────────────────
+// What the page says when no step is shown: nothing is open above low, or
+// what is open is at levels turned off (the settings may open the page
+// without medium), and then how many and how to see them.
+function emptyText() {
+  var off = openFindings().filter(function (f) { return f.level !== 'info' && !view.levels[f.level]; });
+  if (!off.length) {
+    return ['critical', 'high', 'watch'].every(function (l) { return view.levels[l]; })
+      ? 'Nothing to do: no critical, high or medium finding is open.' : 'No open finding at the levels shown.';
+  }
+  var words = ['critical', 'high', 'watch'].filter(function (l) {
+    return off.some(function (f) { return f.level === l; });
+  }).map(function (l) { return D.level_words[l]; });
+  return 'No open finding at the levels shown. ' + plural(off.length, 'finding', 'findings') + ' at ' +
+    (words.length > 1 ? 'the levels ' + words.slice(0, -1).join(', ') + ' and ' + words[words.length - 1] : 'the level ' + words[0]) +
+    (off.length === 1 ? ' is' : ' are') + ' open: click the level above to show ' + (off.length === 1 ? 'it' : 'them') + '.';
+}
 function body() {
   if (view.tab === 'apps') return [tabs()].concat(appsBody());
   var out = [tabs()];
   var gs = groups();
   var step = 0;
-  if (!gs.length) {
-    out.push(h('p.empty', null, view.levels.critical && view.levels.high && view.levels.watch
-      ? 'Nothing to do: no critical, high or medium finding is open.' : 'No open finding at the levels shown.'));
-  }
+  if (!gs.length) out.push(h('p.empty', null, emptyText()));
   gs.forEach(function (g) {
     var n = g.top <= RANK.high ? String(++step) : '';
     out.push(h('section.group', null, h('div.ghead', null, n ? h('span.step', null, n) : null,
@@ -1200,7 +1236,16 @@ if (/^PROGRAMS\//.test(want)) {
   var prog = '';
   try { prog = decodeURIComponent(location.hash.slice(10)); } catch (e) { prog = ''; }
   view.tab = 'apps';
-  if (prog) { view.openApp[prog] = true; focus = appId({name: prog}); focusItem = true; }
+  if (prog) {
+    view.openApp[prog] = true; focus = appId({name: prog}); focusItem = true;
+    // A program reached only at levels the page opens without (the
+    // settings' report_levels) comes back too: its worst level is turned on.
+    var shownLevels = view.levels;
+    view.levels = {critical: true, high: true, watch: true, info: true};
+    var reached = programs().filter(function (p) { return p.name === prog; })[0];
+    view.levels = shownLevels;
+    if (reached && !reached.hits.some(function (x) { return view.levels[x.f.level]; })) view.levels[reached.level] = true;
+  }
 }
 D.findings.forEach(function (f) {
   if (f.id !== want || !/^SQ-[0-9]+$/.test(want)) return;

@@ -146,6 +146,10 @@ fn raw_settings(bytes: &[u8]) -> Raw {
                 }
                 raw.settings.insert(k.to_string(), Value::Array(kept));
             }
+            // Kept as written, the page judges the words.
+            ("report_levels", Value::Array(_)) => {
+                raw.settings.insert(k.to_string(), x.clone());
+            }
             ("cve_records" | "nvd" | "strict_privacy", Value::Bool(b)) => {
                 raw.settings.insert(k.to_string(), Value::Bool(*b));
             }
@@ -156,7 +160,7 @@ fn raw_settings(bytes: &[u8]) -> Raw {
                 raw.settings.insert(k.to_string(), x.clone());
             }
             ("update_delay_days", Value::Null) => {}
-            ("update_delay_days", Value::Number(_)) => {
+            ("update_delay_days" | "tracker_reconcile_days", Value::Number(_)) => {
                 raw.settings.insert(k.to_string(), x.clone());
             }
             ("classifier", Value::Object(c)) => {

@@ -142,7 +142,7 @@ a.badge{text-decoration:underline;text-underline-offset:2px}
 .extl{pointer-events:auto;display:inline-flex;vertical-align:-2px;margin-left:4px;padding:2px;border-radius:4px;color:var(--mut)}
 .extl:hover{color:var(--accent);background:var(--card)}
 .extl:focus-visible{outline:2px solid var(--accent)}
-.avers{display:block;font-size:13px;overflow-wrap:anywhere}
+.avers,.infam{display:block;font-size:13px;overflow-wrap:anywhere}.infam{font-weight:400}
 .awhy{display:block;margin-top:2px}
 .afrow{display:grid;grid-template-columns:56px 180px minmax(0,1fr) max-content;column-gap:14px;align-items:baseline;padding:8px 10px;background:var(--card);border:1px solid var(--line);border-radius:8px}
 .abits .ver,.afinds .ver{font-size:13px}

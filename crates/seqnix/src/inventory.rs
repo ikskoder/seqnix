@@ -39,7 +39,8 @@ pub struct Slot {
 pub type Inventory = BTreeMap<String, BTreeMap<String, Slot>>;
 
 /// The installed packages, the resolved path of each root, and per root the
-/// top-level package sets (`system-path`, `home-manager-path`).
+/// top-level package sets (`system-path`, `home-manager-path`) with the
+/// paths that hold the service units (`UNIT_HOLDERS`).
 #[derive(Debug, Default)]
 pub struct Installed {
     pub inv: Inventory,
@@ -52,7 +53,9 @@ pub fn add_root(found: &mut Installed, label: &str, paths: &[String]) {
     let tops = found.tops.entry(label.to_string()).or_default();
     for p in paths {
         let name = store_name(p).unwrap_or(p.as_str());
-        if matches!(name, "system-path" | "home-manager-path") {
+        if matches!(name, "system-path" | "home-manager-path")
+            || (UNIT_HOLDERS.contains(&name) && store_name(p).is_some())
+        {
             tops.push(p.clone());
         }
         let Some(parsed) = parse_store_name(name) else {
@@ -566,7 +569,7 @@ pub fn users_basis(
     // generation as "current" does not change it.
     let all: BTreeSet<&str> = tops.values().flatten().map(String::as_str).collect();
     // Raise when users_of answers differently for the same input.
-    let mut text = String::from("users-v1\n");
+    let mut text = String::from("users-v2\n");
     for t in all {
         text.push_str(t);
         text.push('\n');
@@ -584,6 +587,28 @@ pub fn users_basis(
     crate::hash::hex(&crate::hash::sha256(text.as_bytes()))
 }
 
+/// The store paths that hold the system's service units: NixOS links its
+/// system and user units from `system-units` and `user-units`, home-manager
+/// its user units from `home-manager-files`. Asked about with the package
+/// sets, so the graph also holds what the services run.
+pub const UNIT_HOLDERS: [&str; 3] = ["system-units", "user-units", "home-manager-files"];
+
+/// A path that every unit refers to (the default `PATH` of a NixOS unit:
+/// coreutils, findutils, grep, sed, systemd; the locales and the time zone
+/// data) says nothing about what a service runs: on a desktop of 2026-12-05
+/// seven paths were referred to by 98 or 99 of 99 units, the next by 7. A
+/// path that more than half of the units refer to directly is no carrier,
+/// once there are this many units (below, half is a few services that
+/// happen to share a program).
+const COMMON_FROM_UNITS: usize = 10;
+
+/// A path that refers directly to this many paths, most of which a top-level
+/// set refers to directly too, is a view of the installed packages (the man
+/// pages that `mandb.service` indexes: 181 of 181), not what a service
+/// runs. On the same desktop the next carriers had at most 20 of 68 (the
+/// settings the display manager runs), open-webui 0 of 319.
+const VIEW_FROM_REFS: usize = 20;
+
 /// The references among the paths of the top-level package sets' closure,
 /// from one `nix-store -q --graph` (instead of one
 /// `--referrers-closure` per store path asked about, which reads the whole
@@ -599,8 +624,25 @@ pub struct Graph {
     /// The programs: what a top-level set refers to directly, with their
     /// package names.
     direct: HashMap<u32, String>,
-    /// The programs that reach a path, once a check per path.
-    reached: HashMap<u32, BTreeSet<u32>>,
+    /// The services by number: the unit's name (`open-webui.service`), or
+    /// the package name of a package whose own units the system links
+    /// (`systemd.packages`: upower, cups).
+    services: Vec<String>,
+    /// By path: the services it is a carrier of, what a service runs (see
+    /// `Graph::parse`). A service uses a path when the path is in the
+    /// closure of one of its carriers.
+    carries: HashMap<u32, Vec<u32>>,
+    /// The programs and the services that reach a path, once a check per
+    /// path.
+    reached: HashMap<u32, (BTreeSet<u32>, BTreeSet<u32>)>,
+}
+
+/// What uses one store path: the programs' package names and the services'
+/// names.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Users {
+    pub programs: BTreeSet<String>,
+    pub services: BTreeSet<String>,
 }
 
 impl Graph {
@@ -620,6 +662,23 @@ impl Graph {
     /// `"<reference>" -> "<referrer>" [...];` a line. None when a line that
     /// starts like an edge does not read as one, or no edge at all reaches
     /// a top-level set: that is no graph of these sets.
+    ///
+    /// The services come from the unit holders among `tops`: what
+    /// `system-units` and `user-units` link that is named `unit-*.service`
+    /// is a NixOS unit, what `home-manager-files` links that is named
+    /// `*.service` (not `hm_*`, its other files) a home-manager unit, and
+    /// any other package the first two link is a package whose own units
+    /// run. A unit's carriers are what it refers to directly, and what its
+    /// scripts (`unit-script-*`) refer to directly, except: the sets, the
+    /// unit holders and other units, the restart and reload triggers
+    /// (`X-Restart-Triggers-*`: a unit restarts when its D-Bus or udev
+    /// configuration changes, it does not run it), a path whose closure
+    /// holds a top-level set (the home-manager generation that
+    /// `home-manager-<user>.service` activates holds every program it
+    /// installs), a path common to the units (`COMMON_FROM_UNITS`), and a
+    /// view of the installed packages (`VIEW_FROM_REFS`). A package with
+    /// units of its own is no carrier when it is a set's, a view or common
+    /// to the units either: systemd ships units and every unit refers to it.
     pub fn parse(dot: &str, tops: &[String]) -> Option<Graph> {
         let mut g = Graph::default();
         let mut edges: Vec<(u32, u32)> = Vec::new();
@@ -644,18 +703,23 @@ impl Graph {
             let list = g.referrers.get_mut(usize::try_from(*r).ok()?)?;
             list.push(*by);
         }
-        let top_ids: BTreeSet<u32> = tops
-            .iter()
-            .filter_map(|t| store_name_full(t))
-            .filter_map(|n| g.ids.get(n).copied())
-            .collect();
-        let names: HashMap<u32, &str> = g.ids.iter().map(|(n, i)| (*i, n.as_str())).collect();
+        let names: HashMap<u32, String> = g.ids.iter().map(|(n, i)| (*i, n.clone())).collect();
+        let tail = |i: &u32| tail_of(&names, *i);
+        let ids_named = |want: &dyn Fn(&str) -> bool| -> BTreeSet<u32> {
+            tops.iter()
+                .filter_map(|t| store_name_full(t))
+                .filter(|n| want(store_tail(n)))
+                .filter_map(|n| g.ids.get(n).copied())
+                .collect()
+        };
+        let top_ids = ids_named(&|t| matches!(t, "system-path" | "home-manager-path"));
+        let holders = ids_named(&|t| UNIT_HOLDERS.contains(&t));
         let mut direct = HashMap::new();
         for (r, by) in &edges {
             // A set is no program, also where it refers to another set.
             if top_ids.contains(by)
                 && !top_ids.contains(r)
-                && let Some(parsed) = names.get(r).and_then(|n| parse_store_name(store_tail(n)))
+                && let Some(parsed) = parse_store_name(tail(r))
             {
                 direct.insert(*r, parsed.pname);
             }
@@ -664,39 +728,199 @@ impl Graph {
             return None;
         }
         g.direct = direct;
+        // What each path refers to directly.
+        let mut refs: HashMap<u32, Vec<u32>> = HashMap::new();
+        for (r, by) in &edges {
+            refs.entry(*by).or_default().push(*r);
+        }
+        // The paths whose closure holds a top-level set.
+        let mut has_set: BTreeSet<u32> = top_ids.clone();
+        let mut todo: Vec<u32> = top_ids.iter().copied().collect();
+        while let Some(i) = todo.pop() {
+            for b in g.referrers_of(i) {
+                if has_set.insert(*b) {
+                    todo.push(*b);
+                }
+            }
+        }
+        // The units and the packages with units of their own.
+        let mut units: Vec<(u32, String)> = Vec::new();
+        let mut packaged: Vec<(u32, String)> = Vec::new();
+        for (r, by) in &edges {
+            if !holders.contains(by) || r == by {
+                continue;
+            }
+            let t = tail(r);
+            let home = tail(by) == "home-manager-files";
+            if !home && t.starts_with("unit-") {
+                if let Some(name) = t.strip_prefix("unit-").filter(|n| n.ends_with(".service")) {
+                    units.push((*r, unit_name(names.get(r).map(String::as_str), name)));
+                }
+            } else if home {
+                if t.ends_with(".service") && !t.starts_with("hm_") {
+                    units.push((*r, unit_name(names.get(r).map(String::as_str), t)));
+                }
+            } else if let Some(parsed) = parse_store_name(t) {
+                packaged.push((*r, parsed.pname));
+            }
+        }
+        units.sort();
+        units.dedup();
+        packaged.sort();
+        packaged.dedup();
+        let unit_ids: BTreeSet<u32> = units.iter().map(|(i, _)| *i).collect();
+        // A unit's candidates: its own references and its scripts'.
+        let mut candidates: Vec<(u32, BTreeSet<u32>)> = Vec::new();
+        for (u, _) in &units {
+            let mut c: BTreeSet<u32> = BTreeSet::new();
+            for r in refs.get(u).into_iter().flatten() {
+                if tail(r).starts_with("unit-script-") {
+                    c.extend(refs.get(r).into_iter().flatten().filter(|x| *x != r));
+                } else {
+                    c.insert(*r);
+                }
+            }
+            c.remove(u);
+            candidates.push((*u, c));
+        }
+        let mut count: HashMap<u32, usize> = HashMap::new();
+        for (_, c) in &candidates {
+            for r in c {
+                let n = count.entry(*r).or_default();
+                *n = n.saturating_add(1);
+            }
+        }
+        let common = |r: &u32| {
+            units.len() >= COMMON_FROM_UNITS
+                && count.get(r).copied().unwrap_or_default().saturating_mul(2) > units.len()
+        };
+        // What a set refers to directly, for `VIEW_FROM_REFS`.
+        let in_set: BTreeSet<u32> = edges
+            .iter()
+            .filter(|(_, by)| top_ids.contains(by))
+            .map(|(r, _)| *r)
+            .collect();
+        let view = |r: &u32| {
+            let own = refs.get(r).map(Vec::as_slice).unwrap_or_default();
+            own.len() >= VIEW_FROM_REFS
+                && own
+                    .iter()
+                    .filter(|x| in_set.contains(x))
+                    .count()
+                    .saturating_mul(2)
+                    > own.len()
+        };
+        let mut service_ids: HashMap<String, u32> = HashMap::new();
+        let mut service = |g: &mut Graph, name: &str| -> Option<u32> {
+            if let Some(i) = service_ids.get(name) {
+                return Some(*i);
+            }
+            let i = u32::try_from(g.services.len()).ok()?;
+            g.services.push(name.to_string());
+            service_ids.insert(name.to_string(), i);
+            Some(i)
+        };
+        for ((u, c), (_, name)) in candidates.iter().zip(&units) {
+            let s = service(&mut g, name)?;
+            for r in c {
+                let t = tail(r);
+                if top_ids.contains(r)
+                    || holders.contains(r)
+                    || has_set.contains(r)
+                    || unit_ids.contains(r)
+                    || t.starts_with("unit-")
+                    || t.starts_with("X-Restart-Triggers-")
+                    || t.starts_with("X-Reload-Triggers-")
+                    || common(r)
+                    || view(r)
+                    || r == u
+                {
+                    continue;
+                }
+                g.carries.entry(*r).or_default().push(s);
+            }
+        }
+        for (p, name) in &packaged {
+            if has_set.contains(p) || view(p) || common(p) {
+                continue;
+            }
+            let s = service(&mut g, name)?;
+            g.carries.entry(*p).or_default().push(s);
+        }
         Some(g)
     }
 
-    /// The package names of the programs whose closure holds `path`: the
-    /// path itself and every path that refers to it, step by step.
-    fn users(&mut self, path: &str) -> BTreeSet<String> {
+    fn referrers_of(&self, i: u32) -> &[u32] {
+        usize::try_from(i)
+            .ok()
+            .and_then(|i| self.referrers.get(i))
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    /// The programs whose closure holds `path` (the path itself and every
+    /// path that refers to it, step by step, that a set refers to
+    /// directly), and the services with a carrier among those paths.
+    fn users(&mut self, path: &str) -> Users {
         let Some(start) = store_name_full(path).and_then(|n| self.ids.get(n).copied()) else {
-            return BTreeSet::new();
+            return Users::default();
         };
         if !self.reached.contains_key(&start) {
             let mut seen: BTreeSet<u32> = BTreeSet::from([start]);
             let mut todo = vec![start];
             while let Some(i) = todo.pop() {
-                let by = usize::try_from(i)
-                    .ok()
-                    .and_then(|i| self.referrers.get(i))
-                    .map(Vec::as_slice)
-                    .unwrap_or_default();
-                for b in by {
+                for b in self.referrers_of(i) {
                     if seen.insert(*b) {
                         todo.push(*b);
                     }
                 }
             }
+            let services: BTreeSet<u32> = seen
+                .iter()
+                .filter_map(|i| self.carries.get(i))
+                .flatten()
+                .copied()
+                .collect();
             seen.retain(|i| self.direct.contains_key(i));
-            self.reached.insert(start, seen);
+            self.reached.insert(start, (seen, services));
         }
-        self.reached
-            .get(&start)
-            .into_iter()
-            .flatten()
-            .filter_map(|i| self.direct.get(i).cloned())
-            .collect()
+        let Some((programs, services)) = self.reached.get(&start) else {
+            return Users::default();
+        };
+        Users {
+            programs: programs
+                .iter()
+                .filter_map(|i| self.direct.get(i).cloned())
+                .collect(),
+            services: services
+                .iter()
+                .filter_map(|i| usize::try_from(*i).ok())
+                .filter_map(|i| self.services.get(i).cloned())
+                .collect(),
+        }
+    }
+}
+
+/// `<name>` of the path numbered `i`, empty when there is none.
+fn tail_of(names: &HashMap<u32, String>, i: u32) -> &str {
+    names.get(&i).map_or("", |n| store_tail(n))
+}
+
+/// A unit's name: the one `.service` file in its store path (NixOS makes
+/// `@` and `:` a `-` in the store name: `getty@.service` is stored as
+/// `unit-getty-.service`), else the name from the store.
+fn unit_name(full: Option<&str>, fallback: &str) -> String {
+    let read = full.and_then(|n| std::fs::read_dir(format!("/nix/store/{n}")).ok());
+    let mut found: Vec<String> = read
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.ends_with(".service"))
+        .collect();
+    match (found.pop(), found.is_empty()) {
+        (Some(n), true) => n,
+        _ => fallback.to_string(),
     }
 }
 
@@ -711,19 +935,25 @@ fn store_tail(name: &str) -> &str {
     name.split_once('-').map_or(name, |(_, t)| t)
 }
 
-/// Which programs the user actually starts pull this package in: a list of
-/// names, "system-wide", or null when nix-store could not say.
+/// More programs than this use a version: it is a library almost everything
+/// uses ("system-wide").
+const USERS_LIMIT: usize = 40;
+
+/// Which programs the user actually starts, and which services the system
+/// runs, pull this package in: (programs, services), each a list of names,
+/// the programs "system-wide" (and the services null) for a library almost
+/// everything uses, both null when nix-store could not say.
 pub fn users_of(
     paths: &BTreeSet<String>,
     tops: &BTreeMap<String, Vec<String>>,
     pname: &str,
     seen: &mut Seen,
-) -> Value {
+) -> (Value, Value) {
     if SYSTEM_WIDE.contains(&pname) {
-        return "system-wide".into();
+        return ("system-wide".into(), Value::Null);
     }
     if seen.users_failed {
-        return Value::Null;
+        return (Value::Null, Value::Null);
     }
     let key: Vec<String> = tops
         .values()
@@ -735,7 +965,7 @@ pub fn users_of(
     // No top-level set (a test inventory without one): no program to ask
     // about, which is an answer.
     if key.is_empty() {
-        return Value::Array(Vec::new());
+        return (Value::Array(Vec::new()), Value::Array(Vec::new()));
     }
     if !seen.graphs.contains_key(&key) {
         let ns = nix_store();
@@ -746,22 +976,28 @@ pub fn users_of(
             .and_then(|dot| Graph::parse(&dot, &key));
         let Some(graph) = graph else {
             seen.users_failed = true;
-            return Value::Null;
+            return (Value::Null, Value::Null);
         };
         seen.graphs.insert(key.clone(), graph);
     }
     let Some(graph) = seen.graphs.get_mut(&key) else {
-        return Value::Null;
+        return (Value::Null, Value::Null);
     };
-    let mut names: BTreeSet<String> = BTreeSet::new();
+    let mut found = Users::default();
     for p in paths.iter().take(6) {
-        names.extend(graph.users(p));
+        let u = graph.users(p);
+        found.programs.extend(u.programs);
+        found.services.extend(u.services);
     }
-    names.remove(pname);
-    if names.len() > 40 {
-        return "system-wide".into();
+    found.programs.remove(pname);
+    // The services never make it "system-wide": the card names the first
+    // few and counts the rest, and a long list of them must not hide the
+    // programs.
+    if found.programs.len() > USERS_LIMIT {
+        return ("system-wide".into(), Value::Null);
     }
-    Value::Array(names.into_iter().map(Value::from).collect())
+    let list = |s: BTreeSet<String>| Value::Array(s.into_iter().map(Value::from).collect());
+    (list(found.programs), list(found.services))
 }
 
 #[cfg(test)]
@@ -797,14 +1033,17 @@ mod tests {
         let mut g = Graph::parse(&dot, &tops).unwrap_or_default();
         assert!(!g.direct.is_empty(), "the graph reads");
         let want: BTreeSet<String> = ["prog-a".to_string(), "prog-b".to_string()].into();
-        assert_eq!(g.users(&p('l', "libfoo-1.2")), want);
-        assert_eq!(g.users(&p('x', "other-1")), ["prog-b".to_string()].into());
+        assert_eq!(g.users(&p('l', "libfoo-1.2")).programs, want);
+        assert_eq!(
+            g.users(&p('x', "other-1")).programs,
+            ["prog-b".to_string()].into()
+        );
         // A program reaches itself; a path outside the graph reaches nothing.
         assert_eq!(
-            g.users(&p('a', "prog-a-1.0")),
+            g.users(&p('a', "prog-a-1.0")).programs,
             ["prog-a".to_string()].into()
         );
-        assert!(g.users(&p('z', "gone-1")).is_empty());
+        assert_eq!(g.users(&p('z', "gone-1")), Users::default());
         // No edge to the sets asked about, or a broken edge line: no graph.
         assert!(Graph::parse(&dot, &[p('q', "system-path")]).is_none());
         assert!(Graph::parse("\"abc", &tops).is_none());
@@ -816,8 +1055,106 @@ mod tests {
             d.replace(&format!("\"{}", h(c)), &format!("\"/nix/store/{}", h(c)))
         });
         let mut g2 = Graph::parse(&full, &tops).unwrap_or_default();
-        assert_eq!(g2.users(&p('l', "libfoo-1.2")), want);
+        assert_eq!(g2.users(&p('l', "libfoo-1.2")).programs, want);
         assert!(Graph::parse("", &tops).is_none());
+    }
+
+    #[test]
+    fn services_are_what_units_run() {
+        // Each name gets its own hash, so the edges read by name.
+        let mut hashes: Vec<String> = Vec::new();
+        let mut full = |name: &str| -> String {
+            let n = hashes
+                .iter()
+                .position(|h| h == name)
+                .unwrap_or(hashes.len());
+            if n == hashes.len() {
+                hashes.push(name.to_string());
+            }
+            format!("{n:032}-{name}")
+        };
+        let mut dot = String::from("digraph G {\n");
+        let mut edge = |from: &str, to: &str| {
+            let (a, b) = (full(from), full(to));
+            dot.push_str(&format!("\"{a}\" -> \"{b}\" [color = \"red\"];\n"));
+        };
+        edge("prog-a-1.0", "system-path");
+        // Ten plain units, each with its own daemon and the paths every unit
+        // has: coreutils is no carrier, so its library names none of them.
+        for i in 0..10 {
+            let unit = format!("unit-d{i}.service");
+            edge(&unit, "system-units");
+            edge(&format!("daemon{i}-1.0"), &unit);
+            edge("coreutils-9.11", &unit);
+        }
+        edge("libacl-2.3", "coreutils-9.11");
+        // A package that ships units and that every unit refers to (systemd)
+        // is no service either.
+        edge("coreutils-9.11", "system-units");
+        // The service that runs the web app, through its script too.
+        edge("unit-webapp.service", "system-units");
+        edge("unit-script-webapp-start", "unit-webapp.service");
+        edge("webapp-2.0", "unit-script-webapp-start");
+        edge("libfoo-1.2", "pyenv-3.13");
+        edge("pyenv-3.13", "webapp-2.0");
+        // A restart trigger is no carrier.
+        edge("X-Restart-Triggers-d3", "unit-d3.service");
+        edge("libtrig-1.0", "X-Restart-Triggers-d3");
+        // home-manager's activation holds every program it installs: no
+        // carrier.
+        edge("unit-home-manager-me.service", "system-units");
+        edge("home-manager-generation", "unit-home-manager-me.service");
+        edge("home-manager-path", "home-manager-generation");
+        edge("prog-h-1.0", "home-manager-path");
+        edge("libh-1.0", "prog-h-1.0");
+        // A home-manager unit, a home-manager file that is no unit, and a
+        // package whose own units the system links.
+        edge("syncer.service", "home-manager-files");
+        edge("syncer-0.5", "syncer.service");
+        edge("libsync-1.0", "syncer-0.5");
+        edge("hm_dbus1services.service", "home-manager-files");
+        edge("libsync-1.0", "hm_dbus1services.service");
+        edge("upower-1.91", "user-units");
+        edge("libsync-1.0", "upower-1.91");
+        // The man pages of what is installed, which a service indexes.
+        edge("unit-mandb.service", "system-units");
+        edge("man-paths", "unit-mandb.service");
+        for i in 0..20 {
+            edge(&format!("tool{i}-1.0"), "system-path");
+            edge(&format!("tool{i}-1.0"), "man-paths");
+        }
+        edge("libtool-1.0", "tool3-1.0");
+        dot.push_str("}\n");
+        let tops: Vec<String> = [
+            "system-path",
+            "home-manager-path",
+            "system-units",
+            "user-units",
+            "home-manager-files",
+        ]
+        .iter()
+        .map(|n| format!("/nix/store/{}", full(n)))
+        .collect();
+        let mut g = Graph::parse(&dot, &tops).unwrap_or_default();
+        let mut ask = |n: &str| {
+            let u = g.users(&format!("/nix/store/{}", full(n)));
+            (
+                u.programs.into_iter().collect::<Vec<_>>(),
+                u.services.into_iter().collect::<Vec<_>>(),
+            )
+        };
+        let none: Vec<String> = Vec::new();
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(ask("libfoo-1.2"), (none.clone(), s(&["webapp.service"])));
+        assert_eq!(ask("libacl-2.3"), (none.clone(), none.clone()));
+        assert_eq!(ask("daemon4-1.0"), (none.clone(), s(&["d4.service"])));
+        assert_eq!(ask("libtrig-1.0"), (none.clone(), none.clone()));
+        assert_eq!(ask("libh-1.0"), (s(&["prog-h"]), none.clone()));
+        assert_eq!(ask("libtool-1.0"), (s(&["tool3"]), none.clone()));
+        assert_eq!(
+            ask("libsync-1.0"),
+            (none.clone(), s(&["syncer.service", "upower"]))
+        );
     }
 
     #[test]

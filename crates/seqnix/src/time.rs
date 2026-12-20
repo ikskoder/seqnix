@@ -2,7 +2,7 @@
 //! formatting them back, and "3 days ago". The local zone is in `tz.rs`.
 //!
 //! Parsing follows Python's `datetime.fromisoformat` after every `Z` became
-//! `+00:00`, for the forms the data uses: a date (`2026-10-27`), a date and
+//! `+00:00`, for the forms the data uses: a date (`2026-10-25`), a date and
 //! time with `T` or a space, minutes or seconds, a fraction of a second,
 //! and `Z`, `+00:00` or `+0000`. Anything else is None.
 
@@ -31,7 +31,7 @@ impl Timestamp {
         self.0.div_euclid(MICROS_PER_SEC)
     }
 
-    /// `2026-11-13T08:24:00Z`, seconds only.
+    /// `2026-11-14T08:24:00Z`, seconds only.
     pub fn iso(self) -> String {
         let secs = self.secs();
         let (y, m, d) = civil_from_days(secs.div_euclid(SECS_PER_DAY));
@@ -61,13 +61,27 @@ pub fn civil_year(t: Timestamp) -> i64 {
     civil_from_days(t.secs().div_euclid(SECS_PER_DAY)).0
 }
 
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// Accept the exact date a server sends, including a matching weekday.
+pub fn parse_http_date(s: &str) -> Option<Timestamp> {
+    let name = s.get(8..11)?;
+    let month = MONTHS.iter().position(|m| *m == name)?.checked_add(1)?;
+    let t = parse_iso(&format!(
+        "{}-{month:02}-{}T{}Z",
+        s.get(12..16)?,
+        s.get(5..7)?,
+        s.get(17..25)?
+    ))?;
+    (http_date(t)? == s).then_some(t)
+}
+
 /// An HTTP date (RFC 9110 IMF-fixdate): `Www, DD Mmm YYYY HH:MM:SS GMT`.
 /// None outside the years 1 to 9999.
 pub fn http_date(t: Timestamp) -> Option<String> {
     const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
     let secs = t.secs();
     let days = secs.div_euclid(SECS_PER_DAY);
     let (y, m, d, hh, mm) = civil_minute(secs);
@@ -311,6 +325,12 @@ mod tests {
 
     #[test]
     fn http_dates() {
+        assert_eq!(
+            parse_http_date("Sun, 15 Dec 2126 15:10:00 GMT"),
+            parse_iso("2126-12-15T15:10:00Z")
+        );
+        assert_eq!(parse_http_date("Sun, 31 Feb 2126 15:10:00 GMT"), None);
+        assert_eq!(parse_http_date("Sun, 15 Dec 2126 15:10:00 PST"), None);
         let at = |iso: &str| parse_iso(iso).and_then(http_date);
         assert_eq!(
             at("2126-11-27T18:03:12Z").as_deref(),
@@ -337,33 +357,33 @@ mod tests {
     #[test]
     fn forms_in_the_data() {
         assert_eq!(
-            p("2026-11-11T14:38:15.957368Z").as_deref(),
-            Some("2026-11-11T14:38:15Z"),
+            p("2026-11-15T14:38:15.957368Z").as_deref(),
+            Some("2026-11-15T14:38:15Z"),
             "tracker"
         );
         assert_eq!(
-            p("2026-10-27").as_deref(),
-            Some("2026-10-27T00:00:00Z"),
+            p("2026-10-25").as_deref(),
+            Some("2026-10-25T00:00:00Z"),
             "KEV dateAdded"
         );
         assert_eq!(
-            p("2026-11-12T00:00:00+0000").as_deref(),
-            Some("2026-11-12T00:00:00Z"),
+            p("2026-11-14T00:00:00+0000").as_deref(),
+            Some("2026-11-14T00:00:00Z"),
             "EPSS score_date"
         );
         assert_eq!(
-            p("2026-11-13T07:20:00Z").as_deref(),
-            Some("2026-11-13T07:20:00Z"),
+            p("2026-11-14T07:20:00Z").as_deref(),
+            Some("2026-11-14T07:20:00Z"),
             "own state"
         );
         assert_eq!(
-            p("2026-11-13T09:20:00+02:00").as_deref(),
-            Some("2026-11-13T07:20:00Z"),
+            p("2026-11-14T09:20:00+02:00").as_deref(),
+            Some("2026-11-14T07:20:00Z"),
             "offset"
         );
         assert_eq!(
-            p(" 2026-11-13 07:20 ").as_deref(),
-            Some("2026-11-13T07:20:00Z"),
+            p(" 2026-11-14 07:20 ").as_deref(),
+            Some("2026-11-14T07:20:00Z"),
             "space, minutes"
         );
     }
@@ -375,19 +395,19 @@ mod tests {
             "2026-13-01",
             "2026-02-30",
             "2025-02-29",
-            "2026-11-13T24:00",
-            "2026-11-13T07:20:00+2400",
-            "2026/11/13",
+            "2026-11-14T24:00",
+            "2026-11-14T07:20:00+2400",
+            "2026/11/14",
             "x",
             "0000-01-01",
-            "2026-11-13T7",
+            "2026-11-14T7",
         ] {
             assert_eq!(parse_iso(s), None, "{s:?}");
         }
         assert!(parse_iso("2024-02-29").is_some(), "a leap day");
         assert_eq!(
-            p("2026-11-13T07").as_deref(),
-            Some("2026-11-13T07:00:00Z"),
+            p("2026-11-14T07").as_deref(),
+            Some("2026-11-14T07:00:00Z"),
             "hours alone"
         );
     }
@@ -405,13 +425,14 @@ mod tests {
 
     #[test]
     fn ago_steps() {
-        let now = parse_iso("2026-11-13T12:00:00Z").unwrap_or(Timestamp(0));
-        assert_eq!(ago("2026-11-13T11:59:00Z", now), "1 minute ago");
-        assert_eq!(ago("2026-11-13T10:31:00Z", now), "89 minutes ago");
-        assert_eq!(ago("2026-11-13T10:30:00Z", now), "1 hour ago");
-        assert_eq!(ago("2026-11-11T12:00:01Z", now), "47 hours ago");
-        assert_eq!(ago("2026-11-11T12:00:00Z", now), "2 days ago");
-        assert_eq!(ago("2026-11-13T12:00:30Z", now), "-1 minutes ago");
+        let now = parse_iso("2026-11-14T12:00:00Z").unwrap_or(Timestamp(0));
+        assert_eq!(ago("2026-11-14T11:59:00Z", now), "1 minute ago");
+        assert_eq!(ago("2026-11-14T10:31:00Z", now), "89 minutes ago");
+        assert_eq!(ago("2026-11-14T10:30:00Z", now), "1 hour ago");
+        let back = |secs: i64| Timestamp(now.0 - secs * MICROS_PER_SEC).iso();
+        assert_eq!(ago(&back(172_799), now), "47 hours ago");
+        assert_eq!(ago(&back(172_800), now), "2 days ago");
+        assert_eq!(ago("2026-11-14T12:00:30Z", now), "-1 minutes ago");
         assert_eq!(ago("garbage", now), "never");
     }
 }

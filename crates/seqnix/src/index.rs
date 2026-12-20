@@ -355,8 +355,56 @@ pub fn sync_channel(
     // Only what this version keeps: an entry of an older one held the names.
     let mut e = Map::new();
     e.insert("channel".into(), ch.into());
+    // The releases this label had as its newest before (`seen`, with the
+    // time each became the newest here, `since`): the update wait takes
+    // them when they turn N days old instead of downloading them again
+    // (delayed.rs, which also thins them). Another channel under the same
+    // label has none.
+    let same_channel = cur.get("channel").and_then(Value::as_str) == Some(ch);
+    let mut seen: Vec<Value> = cur
+        .get("seen")
+        .and_then(Value::as_array)
+        .filter(|_| same_channel)
+        .map(<[Value]>::to_vec)
+        .unwrap_or_default();
+    let since = cur
+        .get("since")
+        .and_then(Value::as_str)
+        .filter(|_| same_channel)
+        .map(str::to_string);
+    let moved = known.as_deref() != Some(release.as_str());
+    // An entry of an older version has no `since`: the last ask stands in.
+    let was_since = since
+        .clone()
+        .or_else(|| {
+            cur.get("checked")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .filter(|_| same_channel);
+    // Only while the wait is on: nothing else reads them or thins them.
+    let waiting = cur.contains_key("delayed");
+    if moved
+        && waiting
+        && let (Some(k), Some(s)) = (known.as_deref(), was_since.as_deref())
+    {
+        seen.push(Value::from(vec![Value::from(k), Value::from(s)]));
+    }
+    // A channel that moved back to a release it had: that one is the newest
+    // again, not a release seen before.
+    seen.retain(|s| {
+        s.as_array().and_then(|p| p.first()).and_then(Value::as_str) != Some(release.as_str())
+    });
+    let since = match since {
+        Some(s) if !moved => s,
+        _ => now.iso(),
+    };
     e.insert("release".into(), release.into());
     e.insert("checked".into(), now.iso().into());
+    e.insert("since".into(), since.into());
+    if !seen.is_empty() {
+        e.insert("seen".into(), Value::Array(seen));
+    }
     // The release N days old (delayed.rs) stays as it is: its own file.
     if let Some(d) = cur.remove("delayed") {
         e.insert("delayed".into(), d);
@@ -392,13 +440,23 @@ fn ask(store: &mut Store, ch: &str, detected: bool, net: &mut Net) -> Result<Str
     };
     if head.status == 404 {
         return Err(Asked::Answer(SourceError(format!(
-            "there is no channel {ch}{why}"
+            "there is no channel {ch}{}",
+            if detected {
+                why
+            } else {
+                ": check its name in the settings"
+            }
         ))));
     }
     if head.status != 200 {
         return Err(Asked::NoAnswer(SourceError(format!(
-            "package index {ch} answered {}{why}",
-            head.status
+            "package index {ch} answered {}{}",
+            head.status,
+            if detected {
+                " (the name was guessed from the system version)"
+            } else {
+                ""
+            }
         ))));
     }
     let Some(release) = release_of(&head.url).filter(|r| plain_name(r)) else {
@@ -494,6 +552,38 @@ pub fn releases_named(meta: &Map) -> Vec<String> {
         }
     }
     out
+}
+
+/// The releases a label had as its newest and keeps for the update wait
+/// (`seen`), of the labels whose wait is on: their files stay in the
+/// store. Never a pin: what the store keeps for the wait comes from the
+/// channels only, so it does not depend on the lock (strict privacy).
+pub fn wait_pool(meta: &Map) -> Vec<String> {
+    let mut out = Vec::new();
+    for (_, e) in meta.iter() {
+        if e.get("delayed").is_some() {
+            out.extend(seen_of(e).into_iter().map(|(r, _)| r));
+        }
+    }
+    out
+}
+
+/// The releases a label's entry had as its newest, with the time each
+/// became the newest (`seen`), older first; entries that do not read are
+/// left out.
+pub fn seen_of(entry: &Value) -> Vec<(String, String)> {
+    entry
+        .get("seen")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|s| {
+            let p = s.as_array()?;
+            let r = p.first()?.as_str()?;
+            let at = p.get(1)?.as_str()?;
+            Some((r.to_string(), at.to_string()))
+        })
+        .collect()
 }
 
 /// Brings the index copy of every configured channel up to date. Returns

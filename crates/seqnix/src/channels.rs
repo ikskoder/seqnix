@@ -238,7 +238,7 @@ mod tests {
 
     #[test]
     fn dates() {
-        assert_eq!(lock_date(1_794_488_728), Some("2026-11-12".into()));
+        assert_eq!(lock_date(1_794_661_528), Some("2026-11-14".into()));
         assert_eq!(lock_date(-1), Some("1969-12-31".into()));
         assert_eq!(lock_date(253_402_300_800), None);
         assert_eq!(lock_date(i64::MAX), None);

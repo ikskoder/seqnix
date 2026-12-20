@@ -54,7 +54,7 @@ assert lib.assertMsg (lib.versionAtLeast curl.version "8.3") "seqnix needs curl 
 assert lib.assertMsg (stdenv.buildPlatform.canExecute stdenv.hostPlatform) "seqnix is not built for another platform: its tests could not run there.";
 
 let
-  version = "0.1.3";
+  version = "0.1.4";
 
   # The Rust workspace and nothing else: an edit of the docs, the scenarios
   # or the nix code does not recompile.

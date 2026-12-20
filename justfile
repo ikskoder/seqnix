@@ -63,6 +63,23 @@ port-phrases:
     cargo run --quiet --locked --release --example phrasediff < "$d/cases.txt" > "$d/rust.txt"
     python3 -I tests/port/compare.py "$d/cases.txt" "$d/expect.txt" "$d/rust.txt" "$d/differences.txt"
 
+# The wording classifier's bounds measured again for one model, compared with
+# another (tests/port/calibrate.py says what and when): a tracker copy and the
+# tool's wording.json in .tmp/calibrate/ first. Every text goes to the
+# provider under the key, and whatever runs this script holds the key: read
+# its diff since the last measurement first. Run again to go on after a stop.
+calibrate key model compare="" provider="gemini" url="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    d=.tmp/calibrate
+    ls "$d/issues.json" "$d/wording.json" > /dev/null || { echo "put the tool's issues.json and wording.json into $d first" >&2; exit 2; }
+    python3 -I tests/port/calibrate.py set "$d" "$d/issues.json" "$d/wording.json"
+    for m in {{ quote(model) }} {{ quote(compare) }}; do
+        if [ -n "$m" ]; then python3 -I tests/port/calibrate.py score "$d" {{ quote(provider) }} {{ quote(key) }} "$m" {{ if url == "" { "" } else { "--url " + quote(url) } }}; fi
+    done
+    python3 -I tests/port/calibrate.py report "$d" {{ quote(model) }} {{ quote(compare) }} > "$d/report.txt"
+    cat "$d/report.txt"
+
 # Local time against glibc as Python 3.13 reads it: every zone of the system's
 # zoneinfo and made-up rules, each change to the second.
 port-tz:
@@ -151,6 +168,8 @@ report-shot mode="":
     # paints only what is in the window: the windows are taller than the page.
     shot card 1280,2600 "#SQ-0001"
     shot family 1280,2800 "#SQ-0003"
+    # An engine family with one program here: the row names the engine.
+    shot family-one 1280,2800 "#SQ-0019"
     shot dark 1280,2800 "#SQ-0006" --force-dark-mode
     shot narrow 420,5200 "#SQ-0001"
     shot low 1280,2600 "#SQ-0015"

@@ -52,7 +52,7 @@ def run(args, **env):
         sys.exit("page_check: %s failed: %s" % (" ".join(args), r.stderr.strip()))
 
 
-def report(name, fixture, **env):
+def report(name, fixture, settings=None, **env):
     state = os.path.join(WORK, name)
     if fixture:
         run([sys.executable, "-I", os.path.join(HERE, "report_fixture.py"), state, NOW], **env)
@@ -60,7 +60,7 @@ def report(name, fixture, **env):
         os.makedirs(state)
     cfg = os.path.join(WORK, name + ".json")
     with open(cfg, "w") as f:
-        f.write("{}\n")
+        json.dump(settings or {}, f)
     run([TOOL, "html"], SEQNIX_STATE=state, SEQNIX_CACHE=os.path.join(WORK, "cache"), SEQNIX_CONFIG=cfg)
     return os.path.join(state, "report.html")
 
@@ -256,9 +256,11 @@ def page_snippets(b):
   val('lock_file', '/home/alice/nixos-config/flake.lock');
   rows('lock_inputs', [['stable', 'nixpkgs'], ['unstable', 'nixpkgs-unstable']]);
   val('update_delay_days', '3');
+  val('tracker_reconcile_days', '7');
   val('hints-update', 'nix flake update && nixos-rebuild switch');
   document.getElementById('nvd').click();
   document.getElementById('strict_privacy').click();
+  document.getElementById('report-level-medium').click();
   val('classifier-provider', 'gemini');
   val('classifier-key_file', '/etc/seqnix/classifier.key');
   val('interval', '6h');
@@ -302,6 +304,7 @@ def try_command(b):
   inputs[0].value = 'stable'; inputs[0].dispatchEvent(new Event('input'));
   inputs[1].value = 'nixos-26.05'; inputs[1].dispatchEvent(new Event('input'));
   val('hints-update', %s);
+  val('tracker_reconcile_days', '14');
   document.getElementById('target-json').click();
   var json = document.getElementById('out').textContent;
   document.getElementById('target-try').click();
@@ -312,6 +315,8 @@ def try_command(b):
     b.open("file://" + web, False)
     want, cmd, clean, hidden, problems = b.eval(fill % json.dumps(hint))
     probs = b.problems() + ([problems] if problems else []) + (["the cleanup is hidden on the try tab"] if hidden else [])
+    if json.loads(want).get("tracker_reconcile_days") != 14:
+        probs.append("the tracker interval did not reach the settings")
     if json.loads(want).get("hints", {}).get("update") != hint:
         probs.append("the hint with quotes did not reach the settings: %r" % want)
     for shell in [s for s in ("bash", "zsh", "dash") if shutil.which(s)]:
@@ -635,6 +640,8 @@ def main():
     empty = report("empty", False)
     # Failed sources, one of them the settings: the row links to the settings page.
     failing = report("failing", True, FAILED_SOURCE="1")
+    # The same state opened with critical findings only (report_levels).
+    crit_only = report("crit-only", True, {"report_levels": ["critical"]})
     demo = demo_page()
     global web
     web = web_page()
@@ -738,18 +745,36 @@ def main():
         b.eval("document.getElementById('expand').click()")
         b.settle()
         fam = b.eval("""(function () {
-          var want = 0, families = 0, advisories = 0;
+          var want = 0, families = 0, advisories = 0, misnamed = 0;
           JSON.parse(document.getElementById('data').textContent).findings.forEach(function (f) {
             f.latest.forEach(function (c) { c.rows.forEach(function (r) { if (r[2] === 'newer') want++; }); });
             if (f.family) families++;
-            if (/program family/.test(f.type)) advisories++;
+            // A KEV entry matched to one package is "check by hand" too, but
+            // never "a program family" (openssh once read that way).
+            if (/program family|could not be checked/.test(f.type)) advisories++;
+            if (!f.family && /program family/.test(f.type)) misnamed++;
           });
           // A family's programs are labelled as programs, never as installed
           // versions (they are not versions of the engine), and a KEV entry
           // matched to one package by name is no family.
           var labels = [].slice.call(document.querySelectorAll('.card dt')).map(function (dt) { return dt.textContent; });
           var drawn = labels.filter(function (t) { return /^Programs that contain/.test(t); }).length;
-          var wrong = families && families < advisories && drawn === families ? 0 : 1;
+          var wrong = families && families < advisories && drawn === families && !misnamed ? 0 : 1;
+          // A family's row names the engine and its card the programs, also
+          // with one program here (ferdium once stood alone as the package
+          // of a Chromium entry, its card a bare version).
+          var single = 0;
+          JSON.parse(document.getElementById('data').textContent).findings.forEach(function (f) {
+            if (!f.family) return;
+            var item = document.getElementById(f.id), pkg = item && item.querySelector('.irow .pkg');
+            var n = {}; f.versions.forEach(function (v) { n[v.name] = true; });
+            var progs = Object.keys(n);
+            if (progs.length === 1) single++;
+            if (!f.family_name || !pkg || pkg.textContent.indexOf(f.family_name) !== 0) wrong = 1;
+            if (progs.length === 1 && pkg && pkg.textContent.indexOf('in ' + progs[0]) < 0) wrong = 1;
+            if (!item || !item.querySelector('.insts.multi .iname')) wrong = 1;
+          });
+          if (!single) wrong = 1;
           return [want, document.querySelectorAll('.fixes .ver.newer').length, wrong, families, advisories, drawn];
         })()""")
         probs = b.problems()
@@ -775,6 +800,16 @@ def main():
         for name in apps:
             frag = "#programs/" + urllib.parse.quote(name, safe="")
             look(b, "report " + frag, url + frag, False, "!!document.querySelector('.acard')")
+        # Opened with critical only: the levels as the settings say, and a
+        # program's address (a reload of the view by program) still opens
+        # every program, whatever its level.
+        crit_url = "file://" + crit_only
+        look(b, "report critical only", crit_url, False,
+             "['critical', 'high', 'watch', 'info'].map(function (l) { return document.getElementById('lvl-' + l).getAttribute('aria-pressed'); }).join() === 'true,false,false,false'",
+             press=False)
+        for name in apps:
+            frag = "#programs/" + urllib.parse.quote(name, safe="")
+            look(b, "report critical only " + frag, crit_url + frag, False, "!!document.querySelector('.acard')", press=False)
         b.open("file://" + demo, False)
         shows = b.eval(DEMO_SHOWS)
         if shows:

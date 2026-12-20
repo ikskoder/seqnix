@@ -20,13 +20,22 @@ var HINTS = [
   ['urgent', 'An extra line when something critical is open', '']
 ];
 var PROVIDER_TEXT = {
-  '': 'Off. Only the built-in word pattern reads the texts. Nothing is sent anywhere.',
+  '': 'Off. Only the built-in word pattern reads the texts, and a match is shown as not confirmed (high), never as critical. Nothing is sent anywhere.',
   jev: 'TypeSafe AI. Public texts that contain words such as "backdoor" are sent to TypeSafe AI with your key.',
   gemini: 'Google Gemini. Public texts that contain words such as "backdoor" are sent to Google with your key.',
   microsoft: 'Your own Microsoft Foundry resource. It needs its address and the name of your deployment.',
   cloudflare: 'Cloudflare Workers AI. It needs the address with your account number.',
   local: 'A server on this computer. Nothing leaves the computer. It needs its address, and a key file only if your server asks for a key.'
 };
+
+// The levels the report can open with (config.rs report_levels), in the
+// report's order, with the report's label and class; and those it opens
+// with when the settings do not choose (config.rs REPORT_LEVELS).
+var REPORT_LEVELS = [['critical', 'CRIT', 'critical'], ['high', 'HIGH', 'high'], ['medium', 'MED', 'watch'], ['low', 'LOW', 'info']];
+var REPORT_DEFAULT = ['critical', 'high', 'medium'];
+function levelWords(list) {
+  return REPORT_LEVELS.map(function (l) { return l[0]; }).filter(function (w) { return list.indexOf(w) >= 0; });
+}
 
 // ── The values ───────────────────────────────────────────────────────────
 function pairs(o) {
@@ -45,7 +54,12 @@ function fromSettings(c) {
   // A hint the tool does not know: shown as a problem, never written out.
   var known = HINTS.map(function (x) { return x[0]; });
   var unknownHints = Object.keys(c.hints || {}).filter(function (k) { return known.indexOf(k) < 0; });
+  // The report's levels: a list of one or more known words, else the default
+  // with the value shown as a problem (null and [] included, as the tool has it).
+  var rl = c.report_levels;
+  var rlOk = Array.isArray(rl) && rl.length > 0 && rl.every(function (w) { return typeof w === 'string' && levelWords([w]).length === 1; });
   return {
+    reportLevels: rlOk ? levelWords(rl) : REPORT_DEFAULT.slice(), reportLevelsBad: 'report_levels' in c && !rlOk,
     channels: pairs(c.channels), lockFile: typeof c.lock_file === 'string' ? c.lock_file : '',
     lockInputs: pairs(c.lock_inputs), hints: hints,
     provider: typeof cl.provider === 'string' ? cl.provider : '',
@@ -68,6 +82,8 @@ function fromSettings(c) {
     ignoreBad: 'ignore' in c && c.ignore !== null && !Array.isArray(c.ignore),
     // The update wait in days, as typed. null in the file is no wait; a
     // value that is not a number is kept to be shown as a problem.
+    reconcile: typeof c.tracker_reconcile_days === 'number' ? String(c.tracker_reconcile_days) : '',
+    reconcileBad: 'tracker_reconcile_days' in c && typeof c.tracker_reconcile_days !== 'number',
     delay: typeof c.update_delay_days === 'number' ? String(c.update_delay_days) : '',
     // The EPSS score from which an affected version notifies, as typed;
     // empty: the default. A value that is not a number is kept as a problem.
@@ -202,6 +218,8 @@ function validate(st) {
   if (st.cveRecordsBad) err.cve_records = 'your file says something other than true or false here, press the button to choose';
   if (st.nvdBad) err.nvd = 'your file says something other than true or false here, press the button to choose';
   if (st.strictBad) err.strict_privacy = 'your file says something other than true or false here, press the button to choose';
+  if (st.reportLevelsBad) err.report_levels = 'your file has something other than a list of critical, high, medium and low here: press a level to choose';
+  else if (!st.reportLevels.length) err.report_levels = 'choose at least one level';
   var seenKeys = {};
   var ignoreProblem = st.ignoreBad ? 'your file has something other than a list here' : '';
   st.ignore.forEach(function (e, i) {
@@ -232,6 +250,9 @@ function validate(st) {
   else if (st.epss !== '' && epssPercent(st.epss) === null) {
     err.epss_threshold_percent = 'a percentage from 0.1 to 50, or empty for 10%';
   }
+  if (st.reconcileBad || (st.reconcile !== '' && !(/^[0-9]{1,3}$/.test(st.reconcile) && Number(st.reconcile) >= 1 && Number(st.reconcile) <= 365))) {
+    err.tracker_reconcile_days = 'a whole number of days from 1 to 365, or empty for 30 days';
+  }
   if (st.delayBad) err.update_delay_days = 'your file has something other than a number here: type the days, or leave it empty';
   else if (st.delay !== '' && !(/^[0-9]{1,3}$/.test(st.delay) && Number(st.delay) >= 1 && Number(st.delay) <= 365)) {
     err.update_delay_days = 'a whole number of days from 1 to 365, or empty for no lag';
@@ -250,6 +271,13 @@ function nixName(label) { return NIX_KEYWORDS.indexOf(label) >= 0 ? nixString(la
 function nixAttrs(indent, rows) {
   return '{\n' + rows.map(function (r) { return indent + '  ' + nixName(r[0]) + ' = ' + r[1] + ';\n'; }).join('') + indent + '}';
 }
+function wordList(ws) {
+  return ws.length > 1 ? ws.slice(0, -1).join(', ') + ' and ' + ws[ws.length - 1] : ws.join('');
+}
+// The default, or a value still to fix: nothing is written for it.
+function reportLevelsDefault(st) {
+  return st.reportLevelsBad || st.reportLevels.join(' ') === REPORT_DEFAULT.join(' ');
+}
 function snippetNix(st) {
   var out = [['enable', 'true']];
   if (st.target === 'nixos' && st.failureTo) out.push(['failureNotifications', nixString(st.failureTo)]);
@@ -259,9 +287,11 @@ function snippetNix(st) {
   if (st.lockInputs.length) out.push(['lockInputs', nixAttrs('  ', st.lockInputs.map(function (r) { return [r[0], nixString(r[1])]; }))]);
   var hints = HINTS.filter(function (x) { return st.hints[x[0]]; }).map(function (x) { return [x[0], nixString(st.hints[x[0]])]; });
   if (hints.length) out.push(['hints', nixAttrs('  ', hints)]);
+  if (st.reconcile !== '') out.push(['trackerReconcileDays', String(Number(st.reconcile))]);
   if (!st.cveRecords) out.push(['cveRecords', 'false']);
   if (!st.nvd) out.push(['nvd', 'false']);
   if (st.strict) out.push(['strictPrivacy', 'true']);
+  if (!reportLevelsDefault(st)) out.push(['reportLevels', '[ ' + st.reportLevels.map(nixString).join(' ') + ' ]']);
   if (st.ignore.length) {
     out.push(['ignore', '[\n' + st.ignore.map(function (e) {
       return '    { key = ' + nixString(e.key || '') + '; level = ' + nixString(e.level || '') + '; reason = ' + nixString(e.reason || '') + '; }\n';
@@ -293,9 +323,11 @@ function snippetJson(st) {
   var hints = {};
   HINTS.forEach(function (x) { if (st.hints[x[0]]) hints[x[0]] = st.hints[x[0]]; });
   if (Object.keys(hints).length) c.hints = hints;
+  if (st.reconcile !== '') c.tracker_reconcile_days = Number(st.reconcile);
   if (!st.cveRecords) c.cve_records = false;
   if (!st.nvd) c.nvd = false;
   if (st.strict) c.strict_privacy = true;
+  if (!reportLevelsDefault(st)) c.report_levels = st.reportLevels.slice();
   if (st.ignore.length) c.ignore = st.ignore.map(function (e) { return {key: e.key, level: e.level, reason: e.reason}; });
   if (st.epss !== '' && epssPercent(st.epss) !== 10) c.epss_threshold_percent = epssPercent(st.epss);
   if (st.delay !== '') c.update_delay_days = Number(st.delay);
@@ -365,6 +397,10 @@ function selftest() {
   });
   if (snippetNix(fromSettings({epss_threshold_percent: 4})).indexOf('epssThresholdPercent = 4;') < 0) bad.push('4% is not written as 4');
   if (snippetNix(fromSettings({epss_threshold_percent: 10})).indexOf('epssThreshold') >= 0) bad.push('the default 10% is written out');
+  // The report's levels in the report's order, the default not written.
+  if (snippetNix(fromSettings({report_levels: ['high', 'critical', 'high']})).indexOf('reportLevels = [ "critical" "high" ];') < 0) bad.push('the report levels are not written in order');
+  if (JSON.parse(snippetJson(fromSettings({report_levels: ['low']}))).report_levels.join() !== 'low') bad.push('the report levels are not in the JSON');
+  if (snippetNix(fromSettings({report_levels: ['medium', 'high', 'critical']})).indexOf('reportLevels') >= 0) bad.push('the default report levels are written out');
   var nix = snippetNix(fromSettings({channels: {stable: 'nixos-26.05'}}));
   if (!/\n  # interval: keep your own line here if you set one\n};\n$/.test(nix)) bad.push('the timer line of the snippet is misplaced: ' + nix);
   // The reader's choice of colours wins over the system's, both ways.
@@ -848,13 +884,22 @@ function update() {
   nvdBtn.title = st.nvdBad ? 'Use the NVD, as seqnix does by default'
     : st.nvd ? 'Stop using the NVD' : 'Use the NVD again';
   strictState.textContent = st.strictBad ? 'Not clear: your file says neither on nor off.'
-    : st.strict ? 'On. The release of your update lag moves on every day, and pins on other releases are not looked at.'
+    : st.strict ? 'On. The release of your update lag is chosen whatever is open, and pins on other releases are not looked at.'
     : 'Off. This is the default, there is nothing to set.';
   strictState.className = 'state ' + (st.strict && !st.strictBad ? 'on' : 'off');
   strictBtn.textContent = st.strictBad ? 'Use the default (off)' : st.strict ? 'Turn off' : 'Turn on';
   strictBtn.title = st.strictBad ? 'Leave strict privacy off, as seqnix does by default'
     : st.strict ? 'Stop strict privacy' : 'Start strict privacy';
-  problemsBox.textContent = n ? (n === 1 ? '1 value needs fixing' : n + ' values need fixing') + ', see the red notes above.' : '';
+  REPORT_LEVELS.forEach(function (l, i) {
+    var on = !st.reportLevelsBad && st.reportLevels.indexOf(l[0]) >= 0;
+    levelBtns[i].ariaPressed = on ? 'true' : 'false';
+    levelBtns[i].title = (on ? 'Open the report without the level ' : 'Open the report with the level ') + l[0];
+  });
+  levelsState.textContent = st.reportLevelsBad ? 'Not clear: your file does not name levels seqnix knows. Until you choose, the report opens with critical, high and medium.'
+    : !st.reportLevels.length ? ''
+    : 'The report opens with ' + wordList(st.reportLevels) + (reportLevelsDefault(st) ? '. This is the default, there is nothing to set.' : '.');
+  levelsState.className = 'state ' + (reportLevelsDefault(st) ? 'off' : 'on');
+  problemsBox.textContent = n ?(n === 1 ? '1 value needs fixing' : n + ' values need fixing') + ', see the red notes above.' : '';
   outBox.textContent = st.target === 'json' ? snippetJson(st) : st.target === 'try' ? snippetTry(st) : snippetNix(st);
   copyBtn.disabled = n > 0;
   copyBtn.title = n ? 'Fix the values above first' : 'Copy the text above';
@@ -967,7 +1012,7 @@ root.appendChild(section('Update lag',
     h('input.text.short', {type: 'text', id: 'update_delay_days', value: st.delay, inputmode: 'numeric', placeholder: '3',
       'aria-describedby': 'msg-update_delay_days', oninput: function (e) { st.delay = e.target.value.trim(); st.delayBad = false; update(); }}), 'update_delay_days'),
   h('p.mut', null, 'What it costs: one small request a day per channel to the list of releases behind releases.nixos.org, ' +
-    'and the package list of the older release (about 10 MB) when it changes, at most once a week (daily while a critical or high finding is open). What is installed here is never sent.')));
+    'and about 40 MB of disk per channel (up to about 70 MB with a long wait) for the package lists of the last few releases, so the older release is usually at hand. A download of about 10 MB only when it is not (or, while a critical or high finding is open, when it is not the exact one). What is installed here is never sent.')));
 var hintFields = HINTS.map(function (x) {
   return h('div.field', null, h('label.flabel', {for: 'hints-' + x[0]}, x[1]),
     h('input.text', {type: 'text', id: 'hints-' + x[0], value: st.hints[x[0]], spellcheck: 'false', autocomplete: 'off',
@@ -979,6 +1024,28 @@ var dropHints = st.unknownHints.length ? h('button.small', {type: 'button', id: 
 root.appendChild(section('What to do',
   'Optional. The advice in a finding, in this computer\'s own commands: a note to yourself, so that months later you do not have to look up how you update this machine. ' +
   'If you remember your commands, leave all three empty: a finding then shows the general sentence in grey.', hintFields, msg.hints, dropHints));
+// The levels as the report shows its buttons, pressed for the levels it opens with.
+var levelBtns = REPORT_LEVELS.map(function (l) {
+  return h('button.cnt.' + l[2], {type: 'button', id: 'report-level-' + l[0], 'aria-describedby': 'msg-report_levels',
+    onclick: function () {
+      var on = st.reportLevels.indexOf(l[0]) >= 0;
+      st.reportLevels = levelWords(st.reportLevels.filter(function (w) { return w !== l[0]; }).concat(on ? [] : [l[0]]));
+      st.reportLevelsBad = false;
+      update();
+    }}, h('span.clv', null, l[1]));
+});
+var levelsState = h('p.state', {id: 'report_levels-state', 'aria-live': 'polite'});
+msg.report_levels = h('div.msg', {id: 'msg-report_levels', 'aria-live': 'polite'});
+root.appendChild(section('Levels in the report',
+  'Which levels the report shows when you open it. The others are still counted at the top of the report, and a click on a level there shows its findings. ' +
+  'It changes only how the report opens: what is found and what you are notified of stay the same.',
+  h('div.counts', {role: 'group', 'aria-label': 'Levels the report shows when it opens'}, levelBtns), levelsState, msg.report_levels));
+root.appendChild(section('Tracker history',
+  'Each check asks the nixpkgs tracker for new and changed issues. Reading the full window again catches deletions and missed edits. ' +
+  'A shorter interval finds them sooner and makes more requests to the volunteer-run tracker.',
+  field('Days between full reads', 'Enter 1 to 365 days. Leave empty for 30 days.',
+    h('input.text.short', {type: 'text', id: 'tracker_reconcile_days', value: st.reconcile, inputmode: 'numeric', placeholder: '30',
+      'aria-describedby': 'msg-tracker_reconcile_days', oninput: function (e) { st.reconcile = e.target.value.trim(); st.reconcileBad = false; update(); }}), 'tracker_reconcile_days')));
 // No question to answer: it is on unless someone turned it off, and the
 // button is the way to turn it off (or back on). A value in the file that
 // is neither is settled by the first press, as "on".
@@ -1038,8 +1105,7 @@ root.appendChild(section('Strict privacy',
   'Two things can still show in its requests to the release server of NixOS: whether a critical or high finding is open here (the release of the update lag then moves on sooner), and which nixpkgs revision your lock file pins (seqnix downloads the package list of that release). ' +
   'Strict privacy hides both.',
   strictState,
-  h('p.mut', null, 'What it costs: with an update lag, the release N days old moves on every day, so seqnix downloads a package list (about 10 MB) for almost every new channel release, some 150 to 300 MB a month. ' +
-    'The advice for your pins works only for a pin on a release seqnix has anyway (the newest release of a channel, or the release of your update lag). Other pins are shown as "not looked at".'),
+  h('p.mut', null, 'What it costs: the advice for your pins works only for a pin on a release seqnix has anyway (the newest release of a channel, or the release of your update lag). Other pins are shown as "not looked at".'),
   h('p.mut', null, 'What it does not hide: the NixOS binary cache sees every package this computer downloads when you update. ' +
     'Your internet provider and your DNS server see which servers seqnix asks and when, and every server sees your IP address (behind a proxy set in the https_proxy variable, the proxy\'s address).'),
   strictBtn, msg.strict_privacy));

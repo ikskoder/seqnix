@@ -163,31 +163,44 @@ pub fn parse_kev(
     Ok(Value::Object(out))
 }
 
-/// A kept copy, before it is used again because the server said the
-/// catalogue did not change: the checks a download passes (its shape, the
-/// count, released within 21 days). A copy that fails them is downloaded.
-pub fn check_copy(k: &Value, min_count: usize, now: Timestamp) -> Result<(), SourceError> {
+/// A kept copy whole in shape: the schema, the count and every field of
+/// every entry, whatever its age. Such a copy may still raise findings when
+/// the download fails (an old KEV is still a KEV), and its count guards the
+/// next download against a catalogue that shrank.
+pub fn check_shape(k: &Value, min_count: usize) -> Result<(), SourceError> {
     let damaged = || SourceError("the local copy of KEV is damaged".into());
     if k.get("schema").and_then(Value::as_i64) != Some(SCHEMA) {
         return Err(damaged());
     }
-    let n = k
-        .get("entries")
-        .and_then(Value::as_object)
-        .ok_or_else(damaged)?
-        .len();
-    if n < min_count {
-        return Err(damaged());
-    }
-    // A copy made before `due` was kept is fetched again, not read as
-    // "no due date".
     let entries = k
         .get("entries")
         .and_then(Value::as_object)
         .ok_or_else(damaged)?;
-    if !entries.values().all(|e| e.get("due").is_some()) {
+    if entries.len() < min_count {
         return Err(damaged());
     }
+    // A copy made before `due` was kept is fetched again, not read as
+    // "no due date".
+    if !entries.iter().all(|(id, e)| {
+        is_cve(id)
+            && ["added", "due", "vendor", "product", "name"]
+                .iter()
+                .all(|key| e.get(key).and_then(Value::as_str).is_some())
+            && ["ransom", "mal"]
+                .iter()
+                .all(|key| e.get(key).and_then(Value::as_bool).is_some())
+    }) {
+        return Err(damaged());
+    }
+    Ok(())
+}
+
+/// A kept copy, before it is used again because the server said the
+/// catalogue did not change, or used to close findings when the download
+/// fails: the checks a download passes (its shape, the count, released
+/// within 21 days). A copy that fails them is downloaded.
+pub fn check_copy(k: &Value, min_count: usize, now: Timestamp) -> Result<(), SourceError> {
+    check_shape(k, min_count)?;
     let released = k
         .get("released")
         .and_then(Value::as_str)

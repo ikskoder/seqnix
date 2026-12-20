@@ -89,9 +89,7 @@ def build(e):
     e.issues.sort(key=lambda x: x["created_at"], reverse=True)
     e.kev = [sc.kev_entry(f"CVE-2020-{i:05d}", "Vendor", f"product{i}", "Example", added=-(i % 400)) for i in range(KEV)]
     e.write()
-    # The tracker in pages of ten, newest first, as its API gives them.
-    for p in range(0, ISSUES, 10):
-        e.put(f"tracker-p{p // 10 + 1}.json", {"count": ISSUES, "results": e.issues[p:p + 10]})
+    e.tracker([dict(it, updated_at=it["created_at"]) for it in e.issues])
     rows = [f"#model_version:v1,score_date:{stamp()}", "cve,epss,percentile"]
     rows += [f"CVE-2026-{i:05d},0.0{i % 97:02d}00,0.5" for i in range(EPSS)]
     with gzip.open(os.path.join(e.fx, "epss.csv.gz"), "wt") as f:
